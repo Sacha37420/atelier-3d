@@ -671,3 +671,20 @@ class CourseDuVerrouTests(LabMixin, TransactionTestCase):
                 fil.join(timeout=30)
         self.assertEqual(sorted(codes), [202, 409])
         self.assertEqual(Job.objects.filter(status__in=[Job.PENDING, Job.RUNNING]).count(), 1)
+
+
+class WorkerRedemarreTests(LabMixin, TestCase):
+    """Lot 2 : au démarrage du worker, les jobs orphelins passent en ERROR."""
+
+    def test_job_orphelin_libere(self):
+        projet = self.projet()
+        orphelins = [Job.objects.create(project=projet, kind=Job.REPAIR, status=s)
+                     for s in (Job.PENDING, Job.RUNNING)]
+        termine = Job.objects.create(project=projet, kind=Job.REPAIR, status=Job.DONE)
+        tasks.liberer_jobs_orphelins()
+        for job in orphelins:
+            job.refresh_from_db()
+            self.assertEqual(job.status, Job.ERROR)
+        termine.refresh_from_db()
+        self.assertEqual(termine.status, Job.DONE)
+        self.assertFalse(Job.objects.filter(status__in=[Job.PENDING, Job.RUNNING]).exists())

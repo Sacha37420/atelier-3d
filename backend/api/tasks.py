@@ -23,6 +23,8 @@ from pathlib import Path
 import numpy as np
 import trimesh
 from celery import shared_task
+from celery.signals import worker_ready
+from celery.signals import worker_ready
 from trimesh.resolvers import FilePathResolver
 from django.core.files import File
 from django.db.models import Max
@@ -802,3 +804,14 @@ def run_cad_assemble(self, job_id: int):
         project.assembly_status = Project.ASSEMBLY_ERROR
         project.save(update_fields=['assembly_status'])
         job.set_state(status=Job.ERROR, message=_failure_message(exc))
+
+
+@worker_ready.connect
+def liberer_jobs_orphelins(sender=None, **kwargs):
+    """Au démarrage du worker aucun job ne tourne réellement : ceux restés
+    PENDING/RUNNING (redéploiement pendant un calcul) passent en ERROR, sinon
+    le verrou global répond 409 à tout le monde."""
+    return Job.objects.filter(status__in=[Job.PENDING, Job.RUNNING]).update(
+        status=Job.ERROR,
+        message='Interrompu par le redémarrage du worker : relancez le calcul.',
+    )

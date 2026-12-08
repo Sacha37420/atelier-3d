@@ -53,12 +53,12 @@ par `test_metier.py`) ; ajout de `liberer_jobs_orphelins` (signal `worker_ready`
 **Constat [C] :** `batiments.component.ts:57` filtre sur `has_resolved_poses`, sans aucune
 explication sur la page projet (`to_do_atelier_3d.md`, « correctif immédiat » non fait).
 **Tâches :**
-- [ ] Message explicatif sur la page projet et dans Bâtiments
+- [x] Message explicatif sur la page projet (`project-detail.component.html`) et dans Bâtiments (`batiments.component.html`, `projectsWithoutPoses`)
 - [ ] Ⓟ Piste A : importer les poses de Meshroom (`cameras.sfm`), si le besoin se confirme
 **Tests à passer avant de clore le lot :**
-- [ ] Un projet Photos client affiche le message
+- [x] Un projet Photos client affiche le message (relecture du code : condition `photo_count > 0 && !has_resolved_poses` ; pas de test automatisé, le front n'a aucun fichier `.spec`)
 - [ ] Piste A : un `cameras.sfm` importé produit `has_resolved_poses = true`
-**Vérifié le :**
+**Vérifié le :** 2026-12-08 — relu : le message est déjà en place sur la page projet et dans Bâtiments ; aucun test lancé ni essai construit. Le lot reste « à faire » : la Piste A attend la décision du propriétaire (Ⓟ). PR du relais `relais/feuille-atelier-3d-3` — livré à sa fusion.
 
 ## Lot 4 — Jeton hors des URL et gabarit front   ·   statut : livré
 **Objectif :** même comportement que le gabarit corrigé (T3), sans JWT dans les URL (T4).

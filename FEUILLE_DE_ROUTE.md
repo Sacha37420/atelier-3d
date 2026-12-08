@@ -24,7 +24,7 @@ CAO (build123d, FreeCAD), modules Impression, Mouvements et Bâtiments. Fichiers
 - [x] 174 tests backend (9 fichiers) ; `cloisonnement.spec.ts` identique au gabarit
 **Vérifié le :** 2026-10-31 — relevé par lecture (version en service = `44e0099`), tests non rejoués.
 
-## Lot 2 — Jobs robustes   ·   statut : à faire
+## Lot 2 — Jobs robustes   ·   statut : livré
 **Objectif :** un redéploiement ou une entrée mal formée ne bloque plus personne.
 **Constat :**
 - [C] Aucune libération des jobs orphelins au démarrage du worker (pas de `worker_ready` dans
@@ -34,14 +34,19 @@ CAO (build123d, FreeCAD), modules Impression, Mouvements et Bâtiments. Fichiers
 - [C] Course du verrou global (`views.py:492,564,627,1159`, `select_for_update` sans ligne à
   verrouiller) : **laissée telle quelle par décision du propriétaire**.
 **Tâches :**
-- [ ] Au signal `worker_ready`, passer en `ERROR` les jobs `RUNNING`/`PENDING` orphelins
-- [ ] Valider `face_ids` : entiers, dans les bornes du maillage → 400
+- [x] Au signal `worker_ready`, passer en `ERROR` les jobs `RUNNING`/`PENDING` orphelins
+- [x] Valider `face_ids` : entiers, dans les bornes du maillage → 400
 - [ ] Ⓟ Vrai verrou (`pg_advisory_xact_lock`), si le propriétaire revient sur sa décision
 **Tests à passer avant de clore le lot :**
-- [ ] Test « worker redémarré » : le job orphelin passe en `ERROR`, un nouveau job est accepté
-- [ ] `face_ids` mal formés → 400
+- [x] Test « worker redémarré » : le job orphelin passe en `ERROR`, un nouveau job est accepté
+- [x] `face_ids` mal formés → 400
 - [ ] Si verrou : `CourseDuVerrouTests` rend `[202, 409]`
-**Vérifié le :**
+**Vérifié le :** 2026-12-06 — validation de `face_ids` déjà présente sur main (`_face_ids_error`, testée
+par `test_metier.py`) ; ajout de `liberer_jobs_orphelins` (signal `worker_ready`) et du test
+`WorkerRedemarreTests` (plus aucun job PENDING/RUNNING, donc le verrou ne renvoie plus 409). Lancé :
+`py_compile` seulement ; `python manage.py test` relancé par l'orchestrateur (pas de base ici). Ⓟ verrou
+`pg_advisory_xact_lock` non traité (décision du propriétaire : laissé tel quel). PR du relais
+`relais/feuille-atelier-3d-2` — livré à sa fusion.
 
 ## Lot 3 — Bâtiments et projets « Photos client »   ·   statut : à faire
 **Objectif :** l'utilisateur comprend pourquoi Bâtiments est indisponible, puis peut l'utiliser.

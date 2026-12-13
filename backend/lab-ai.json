@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "provider": "modal",
+  "title": "Atelier 3D",
+  "services": [
+    {"name": "recon3d", "kind": "recon3d", "model": "colmap-openmvs-l4"}
+  ]
+}

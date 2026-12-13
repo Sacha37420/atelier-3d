@@ -89,6 +89,19 @@ STORAGE_NAMESPACE = config('STORAGE_NAMESPACE', default='atelier-3d')
 KEYCLOAK_ADMIN_CLIENT_ID = config('KEYCLOAK_ADMIN_CLIENT_ID', default='atelier-3d-admin')
 KEYCLOAK_ADMIN_CLIENT_SECRET = config('KEYCLOAK_ADMIN_CLIENT_SECRET', default='')
 
+# ── IA du lab (Modal, par oauth-hub) — api/lab_ai.py, contrats modal-ia I3 et ──
+# atelier-3d-modal I4 : `manage.py enregistrer_ia` publie backend/lab-ai.json au démarrage.
+LAB_AI_APP = config('LAB_AI_APP', default='') or 'atelier-3d'
+LAB_AI_OAUTH_HUB_URL = config('LAB_AI_OAUTH_HUB_URL', default='http://oauth-hub-backend:8000')
+# Compte de service atelier-3d-admin : par défaut celui que create-app-client.sh écrit déjà
+# (KEYCLOAK_ADMIN_CLIENT_ID/SECRET, ci-dessus) — jamais un second exemplaire du secret.
+# Repli par `or` : une ligne `LAB_AI_SERVICE_CLIENT_ID=` vide dans .env l'emporterait sur `default=`.
+LAB_AI_SERVICE_CLIENT_ID = config('LAB_AI_SERVICE_CLIENT_ID', default='') or KEYCLOAK_ADMIN_CLIENT_ID
+LAB_AI_SERVICE_CLIENT_SECRET = config('LAB_AI_SERVICE_CLIENT_SECRET', default='') or KEYCLOAK_ADMIN_CLIENT_SECRET
+LAB_AI_KEYCLOAK_TOKEN_URL = config('LAB_AI_KEYCLOAK_TOKEN_URL', default='http://keycloak:8080/realms/ssolab/protocol/openid-connect/token')
+LAB_AI_WAIT_S = config('LAB_AI_WAIT_S', default=55, cast=int)
+LAB_AI_TIMEOUT_S = config('LAB_AI_TIMEOUT_S', default=55, cast=int)
+
 # ── Répertoire de travail des jobs (scratch local, jamais dans storage) ────────
 # Intermédiaires de calcul : bases COLMAP, nuages de points denses, images
 # redimensionnées — plusieurs Go par job, lus et réécrits en boucle par des

@@ -86,6 +86,20 @@ explication sur la page projet (`to_do_atelier_3d.md`, « correctif immédiat »
 - [x] Cloisonnement `ok` par le moteur — verdict `ok`, origine `moteur`, 2026-11-01 (`<LAB_STATE_DIR>/tests/atelier-3d.json`)
 **Vérifié le :**
 
+## Lot 6 — Définition d'IA publiée à oauth-hub (reconstruction sur Modal, étape 1)   ·   statut : livré
+**Objectif :** atelier-3d publie sa définition d'IA à chaque démarrage, comme les autres apps à IA
+(chantier `atelier-3d-modal`, contrat v1, interface I4). Le calcul sur Modal lui-même est le lot suivant
+(worker, interface) — rien n'appelle encore `lab_ai`.
+**Tâches :**
+- [x] `api/lab_ai.py` et `api/management/commands/enregistrer_ia.py` copiés à l'identique du gabarit
+- [x] `backend/lab-ai.json` : service `recon3d`, sorte `recon3d`, modèle `colmap-openmvs-l4`
+- [x] Réglages `LAB_AI_*` (`config/settings.py`) : compte de service `atelier-3d-admin` repris de `KEYCLOAK_ADMIN_CLIENT_*`
+- [x] `CMD` du backend : `migrate && { enregistrer_ia || true; } && exec gunicorn` (seule ligne changée du Dockerfile)
+**Tests à passer avant de clore le lot :**
+- [x] `test_lab_ai_identite` (empreintes du gabarit) et `test_enregistrer_ia` (dont définition exactement I4, réglages absents)
+- [x] Démarrage réel (image existante, clone monté, faux oauth-hub) : définition acceptée, refusée, compte de service absent — gunicorn démarre dans les trois cas
+**Vérifié le :** 2026-12-13 — `chantiers/tests/essai.sh` sur le clone : 217 tests OK (1 échec attendu) ; démarrage réel des trois cas. Non déployé ; oauth-hub doit connaître la sorte `recon3d` et lister atelier-3d dans `OAUTH_HUB_AI_APPS`.
+
 ## Mise en service — chantier « failles » (2026-11-01)
 Les mentions « non déployé » ci-dessus datent d'avant cette mise en service. Image construite pendant
 que l'ancienne tournait, `scripts/app-test.sh` : 175 tests OK, puis `up -d --no-build` ; ports

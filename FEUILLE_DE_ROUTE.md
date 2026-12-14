@@ -145,9 +145,14 @@ calcul de v1 par défaut et ajoute des réglages d'essai (points ALIKED, apparie
 global, densification) et la mesure du démarrage. Le choix des réglages par défaut est un lot suivant.
 **Tâches :**
 - [x] `backend/lab-ai.json` : modèle `colmap4-openmvs-l4` (l'activation passe « à mettre à jour »)
+- [x] Banc réel du 2026-12-14 (`chantiers/atelier-3d-modal/lot0/RESULTATS.md`) : préchauffage OK, placement
+  global 37/96 photos sur p38, densification processeur bien plus dense ; points ALIKED/LightGlue non mesurés
+  (ONNX Runtime 1.30 exige le cudart de CUDA ≥ 12.8)
+- [x] `backend/lab-ai.json` : modèle `colmap4-openmvs-cu128-l4` (même calcul, base CUDA 12.8.1)
 **Tests à passer avant de clore le lot :**
 - [x] `test_enregistrer_ia` (définition I4 avec le nouveau modèle)
-- [ ] En réel : activation reconstruite, banc sur trois projets (`chantiers/atelier-3d-modal/lot0/`)
+- [x] En réel : activation reconstruite, banc sur trois projets (`chantiers/atelier-3d-modal/lot0/`)
+- [ ] En réel : points ALIKED/LightGlue mesurés sur la base CUDA 12.8.1
 **Vérifié le :**
 
 ## Mise en service — chantier « failles » (2026-11-01)

@@ -2,9 +2,10 @@
 « un seul job à la fois », envoi à Celery au commit seulement, transitions
 PENDING → RUNNING → DONE / ERROR jouées en local sur les vraies tâches.
 
-Aucun calcul lourd : COLMAP, OpenMVS, FreeCAD et pymeshlab sont remplacés là où
-la tâche les appellerait ; seuls trimesh (une boîte) et build123d (une boîte)
-tournent réellement.
+Aucun calcul lourd : FreeCAD et pymeshlab sont remplacés là où la tâche les
+appellerait, la reconstruction (calculée sur Modal) parle au faux service I3 des
+helpers ; seuls trimesh (une boîte) et build123d (une boîte) tournent réellement.
+Le détail de la reconstruction sur Modal est dans test_reconstruction_modal.py.
 """
 import functools
 import io
@@ -25,7 +26,7 @@ from api.models import (
     Project,
 )
 
-from .helpers import ALICE, BOB, CHLOE, DAVID, LabMixin, boite_ply, temporaires
+from .helpers import ALICE, BOB, CHLOE, DAVID, SUB_BOB, LabMixin, boite_ply, temporaires
 
 TACHES = ('run_reconstruction', 'run_mesh_import', 'run_repair', 'run_facade_segmentation',
           'run_cad_build', 'run_cad_assemble')
@@ -136,8 +137,9 @@ class LancementTests(Base):
                 job.set_state(status=Job.DONE)
 
     def test_verrou_global_un_job_actif_bloque_tout_tous_projets_confondus(self):
+        # Sauf la reconstruction : calculée sur le Modal de l'utilisateur, hors du verrou (I5).
         ailleurs = Job.objects.create(project=self.projet(DAVID), kind=Job.REPAIR, status=Job.PENDING)
-        lancements = self.lancements()
+        lancements = [l for l in self.lancements() if l[1] != Job.RECONSTRUCTION]
         for statut in (Job.PENDING, Job.RUNNING):
             ailleurs.set_state(status=statut)
             for nom, kind, lancer in lancements:
@@ -183,7 +185,10 @@ class LancementTests(Base):
         resp = self.bob.post(url, {'preset': 'rapide'}, format='json')                   # un éditeur lance
         self.assertEqual(resp.status_code, 202)
         job = Job.objects.get()
-        self.assertEqual((job.params, job.owner_email), ({'preset': 'rapide'}, BOB))
+        # Qui paie : le `sub` du lanceur (jamais l'email), gardé côté serveur.
+        self.assertEqual((job.params, job.owner_email), ({'preset': 'rapide', 'sub': SUB_BOB}, BOB))
+        self.assertEqual(resp.json()['params'], {'preset': 'rapide'})
+        self.assertEqual(self.chloe.get(f'/api/jobs/{job.id}/').json()['params'], {'preset': 'rapide'})
 
     def test_import_de_maillage_fichiers_controles_puis_poses_dans_le_repertoire_de_travail(self):
         url = f'/api/projects/{self.p.id}/mesh-import/'
@@ -396,34 +401,6 @@ class TachesTests(Base):
         self.maillage(self.p)
         self.storage.arrete = False
         self.assertEqual(self.alice.post(f'/api/projects/{self.p.id}/repair/', {}, format='json').status_code, 202)
-
-    # ── RECONSTRUCTION (COLMAP remplacé) ─────────────────────────────────────
-    def test_reconstruction_sans_trois_photos_finit_en_erreur_sans_lancer_colmap(self):
-        Photo.objects.create(project=self.p, file=self.deposer(self.p, f'projects/{self.p.id}/photos/a.jpg', jpeg()))
-        with mock.patch('api.tasks._run') as colmap:
-            job = self.jouer(tasks.run_reconstruction, self.job(Job.RECONSTRUCTION))
-        self.assertEqual(job.status, Job.ERROR)
-        self.assertIn('3 photos', job.message)
-        colmap.assert_not_called()
-
-    def test_reconstruction_lit_les_photos_dans_storage_et_s_arrete_a_la_premiere_etape_en_echec(self):
-        for i in range(3):
-            chemin = self.deposer(self.p, f'projects/{self.p.id}/photos/{i}.jpg', jpeg(2400, 100))
-            Photo.objects.create(project=self.p, order=i, file=chemin)
-        echec = tasks.ReconstructionError('colmap a échoué : pas de points')
-        with mock.patch('api.tasks._run', side_effect=echec) as colmap:
-            job = self.jouer(tasks.run_reconstruction, self.job(Job.RECONSTRUCTION, preset='rapide'))
-        self.assertEqual((job.status, job.message), (Job.ERROR, 'colmap a échoué : pas de points'))
-        self.assertEqual(colmap.call_count, 1)
-        commande = [str(c) for c in colmap.call_args[0][0]]
-        self.assertEqual(commande[:2], ['colmap', 'feature_extractor'])
-        # Sans ce drapeau COLMAP tente un contexte OpenGL et s'arrête net (machine sans écran).
-        self.assertEqual(commande[commande.index('--SiftExtraction.use_gpu') + 1], '0')
-        images = sorted((self.travail(job) / 'images').iterdir())
-        self.assertEqual([p.name for p in images], ['0.jpg', '1.jpg', '2.jpg'])
-        self.assertEqual(Image.open(images[0]).size, (1200, 50))    # préréglage « rapide » : 1200 px au plus
-        self.assertEqual(Mesh.objects.count(), 0)
-        self.assertFalse(Photo.objects.filter(camera_pose__isnull=False).exists())
 
     # ── REPAIR (pymeshlab remplacé) ──────────────────────────────────────────
     def test_reparation_sans_maillage_finit_en_erreur(self):

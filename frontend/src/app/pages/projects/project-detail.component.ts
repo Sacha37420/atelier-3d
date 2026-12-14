@@ -12,8 +12,13 @@ import {
 import { MeshViewerComponent } from '../../components/mesh-viewer/mesh-viewer.component';
 import { AuthSrcDirective } from '../../shared/auth-src.directive';
 import { AuthBlobService } from '../../core/auth-blob.service';
+import { AiErrorComponent } from '../../shared/lab-ai/ai-error.component';
+import { AiStatusBannerComponent } from '../../shared/lab-ai/ai-status-banner.component';
+import { readAiError } from '../../shared/lab-ai/lab-ai';
 
 const POLL_INTERVAL_MS = 2000;
+const RECONSTRUCTION_MODAL_NOTICE =
+  'Les photos sont envoyées à votre compte Modal (États-Unis) pour le calcul, puis effacées.';
 const PRESET_LABELS: Record<Preset, string> = { rapide: 'Rapide', equilibre: 'Équilibré', precis: 'Précis' };
 
 export type InitMode = 'photos' | 'cao' | 'photos_client';
@@ -21,7 +26,7 @@ export type InitMode = 'photos' | 'cao' | 'photos_client';
 /**
  * Page Projet (Lot 1 + Lot 5) : un `Project` n'a qu'une seule façon de
  * démarrer réellement en cours d'usage, mais TROIS méthodes équivalentes pour
- * initialiser son maillage — photos (Reconstruction serveur, Lot 1), photos
+ * initialiser son maillage — photos (Reconstruction sur le compte Modal de l'utilisateur, Lot 1), photos
  * client (photogrammétrie faite par le client avec son propre logiciel, puis
  * import du résultat) ou conception CAO manuelle (sketchs/opérations, Lot
  * 5.1) : les trois produisent un `Mesh` standard, ensuite utilisable à
@@ -37,7 +42,7 @@ export type InitMode = 'photos' | 'cao' | 'photos_client';
 @Component({
   selector: 'app-project-detail',
   standalone: true,
-  imports: [FormsModule, RouterLink, MeshViewerComponent, AuthSrcDirective, DecimalPipe],
+  imports: [FormsModule, RouterLink, MeshViewerComponent, AuthSrcDirective, DecimalPipe, AiErrorComponent, AiStatusBannerComponent],
   templateUrl: './project-detail.component.html',
   styleUrl: './project-detail.component.scss',
 })
@@ -63,6 +68,9 @@ export class ProjectDetailComponent implements OnDestroy {
 
   readonly selectedPreset = signal<Preset>('equilibre');
   readonly estimate = signal<ReconstructionEstimate | null>(null);
+  /** Dernière erreur de lancement d'une reconstruction (corps `ai_*` ou autre). */
+  readonly reconstructionError = signal<unknown>(null);
+  readonly reconstructionModalNotice = RECONSTRUCTION_MODAL_NOTICE;
   readonly launching = signal(false);
 
   private projectId!: number;
@@ -83,24 +91,28 @@ export class ProjectDetailComponent implements OnDestroy {
     return jobs.find((j) => j.status === 'PENDING' || j.status === 'RUNNING') ?? null;
   });
 
-  // Le verrou global n'autorise qu'un seul job actif tous modules confondus —
-  // ces deux computed ne servent qu'à savoir laquelle des deux cartes
-  // (Reconstruction / Construction CAO) doit afficher sa propre barre de
-  // progression pour CE job précis.
-  readonly activeReconstructionJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'RECONSTRUCTION' ? job : null;
+  // La reconstruction part sur le compte Modal de l'utilisateur : elle n'est plus
+  // dans le verrou global de l'atelier (une seule reconstruction active par
+  // utilisateur, décidé par le backend). Les autres jobs lourds (CAO, import,
+  // réparation, façade, assemblage) gardent entre eux ce verrou global — un seul
+  // actif à la fois. Il peut donc y avoir en même temps une reconstruction et un
+  // autre job : chaque carte cherche le job actif de SON type parmi tous les jobs.
+  private activeJobOfKind(kind: Job['kind']): Job | null {
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind === kind && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
+  }
+
+  /** Job actif soumis au verrou global (tout sauf une reconstruction). */
+  readonly activeHeavyJob = computed(() => {
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind !== 'RECONSTRUCTION' && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
   });
 
-  readonly activeCadBuildJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'CAD_BUILD' ? job : null;
-  });
+  readonly activeReconstructionJob = computed(() => this.activeJobOfKind('RECONSTRUCTION'));
 
-  readonly activeMeshImportJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'MESH_IMPORT' ? job : null;
-  });
+  readonly activeCadBuildJob = computed(() => this.activeJobOfKind('CAD_BUILD'));
+
+  readonly activeMeshImportJob = computed(() => this.activeJobOfKind('MESH_IMPORT'));
 
   readonly lastFinishedMeshImportJob = computed(() => {
     const jobs = this.project()?.jobs ?? [];
@@ -191,10 +203,7 @@ export class ProjectDetailComponent implements OnDestroy {
   // essai de résolution refusé (409) : cf. launchAssemble()/resolveAnyway().
   readonly outdatedInstances = signal<OutdatedInstanceInfo[]>([]);
 
-  readonly activeAssembleJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'CAD_ASSEMBLE' ? job : null;
-  });
+  readonly activeAssembleJob = computed(() => this.activeJobOfKind('CAD_ASSEMBLE'));
 
   readonly lastFinishedAssembleJob = computed(() => {
     const jobs = this.project()?.jobs ?? [];
@@ -239,8 +248,7 @@ export class ProjectDetailComponent implements OnDestroy {
         this.project.set(project);
         this.loading.set(false);
         this.refreshEstimate();
-        const active = this.activeJob();
-        if (active) this.startPoll(active.id);
+        if (this.activeJob()) this.startPoll();
         if (project.project_type === 'assembly') this.reloadAssembly();
       },
       error: () => { this.error.set("Impossible de charger le projet."); this.loading.set(false); },
@@ -373,37 +381,54 @@ export class ProjectDetailComponent implements OnDestroy {
     const confirmed = window.confirm(
       `Lancer la reconstruction (preset ${this.presetLabels[this.selectedPreset()]}) sur ` +
       `${project.photo_count} photos ?\nDurée estimée : ${est ? this.formatDuration(est.estimated_seconds) : '?'}.` +
-      `${warning}${scaleWarning}\n\nUn seul job lourd peut tourner à la fois pour tout l'atelier.`,
+      `${warning}${scaleWarning}\n\n${RECONSTRUCTION_MODAL_NOTICE}`,
     );
     if (!confirmed) return;
 
     this.launching.set(true);
+    this.reconstructionError.set(null);
     this.api.launchReconstruction(this.projectId, this.selectedPreset()).subscribe({
       next: (job) => { this.launching.set(false); this.reload(); this.startPoll(job.id); },
       error: (err) => {
         this.launching.set(false);
-        this.error.set(
-          err?.status === 409
-            ? "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, tous modules confondus."
-            : "Échec du lancement de la reconstruction.",
-        );
+        // Erreur d'IA (`ai_*`) : affichée par <app-ai-error> dans la carte. Sinon
+        // (409 « reconstruction déjà en cours pour votre compte », 400…), le
+        // message du backend.
+        this.reconstructionError.set(err);
+        if (!readAiError(err)) {
+          this.error.set(err?.error?.detail ?? 'Échec du lancement de la reconstruction.');
+        }
       },
     });
   }
 
-  private startPoll(jobId: number): void {
+  // Suit tous les jobs actifs du projet (une reconstruction peut tourner en même
+  // temps qu'un autre job lourd), plus `jobId` s'il vient d'être lancé et n'est
+  // pas encore dans le projet rechargé. Dès qu'un job se termine, `reload()`
+  // relance le suivi sur ceux qui restent actifs.
+  private startPoll(jobId?: number): void {
     this.stopPoll();
     this.pollHandle = setInterval(() => {
-      this.api.getJob(jobId).subscribe({
-        next: (job) => {
-          if (job.status === 'DONE' || job.status === 'ERROR') {
-            this.stopPoll();
-            this.reload();
-          } else {
-            this.patchJobInProject(job);
-          }
-        },
-      });
+      const ids = new Set(
+        (this.project()?.jobs ?? [])
+          .filter((j) => j.status === 'PENDING' || j.status === 'RUNNING')
+          .map((j) => j.id),
+      );
+      if (jobId !== undefined) ids.add(jobId);
+      if (ids.size === 0) { this.stopPoll(); return; }
+      for (const id of ids) {
+        this.api.getJob(id).subscribe({
+          next: (job) => {
+            if (!this.pollHandle) return; // un autre job de ce tour a déjà déclenché reload()
+            if (job.status === 'DONE' || job.status === 'ERROR') {
+              this.stopPoll();
+              this.reload();
+            } else {
+              this.patchJobInProject(job);
+            }
+          },
+        });
+      }
     }, POLL_INTERVAL_MS);
   }
 

@@ -14,7 +14,7 @@ requests>=2.31
 celery>=5.3
 redis>=5.0
 
-# ── Traitement 3D (Lot 0 : COLMAP/OpenMVS CPU-only compilés dans le Dockerfile) ─
+# ── Traitement 3D (la reconstruction COLMAP/OpenMVS calcule sur Modal, cf. lab_ai_jobs.py) ─
 # open3d PAS installé : ses wheels pip exigent AVX2, or le CPU cible (2 vCPU, sans
 # AVX, cf. to_do_3D.md) le fait crasher (SIGILL) au simple `import`. Le repli
 # Poisson du Lot 2 (maillage trop dégradé) utilise le filtre pymeshlab

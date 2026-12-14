@@ -14,7 +14,7 @@ ligne périmés). Légende : [C] constaté, [D] déduit.
 python manage.py test
 
 ## Lot 1 — Existant : photogrammétrie, import, CAO, Impression, Mouvements, Bâtiments   ·   statut : livré
-**Objectif :** reconstruction COLMAP/OpenMVS, import de maillages produits chez le client, conception
+**Objectif :** reconstruction COLMAP/OpenMVS (sur Modal depuis le Lot 7), import de maillages produits chez le client, conception
 CAO (build123d, FreeCAD), modules Impression, Mouvements et Bâtiments. Fichiers dans `storage`
 (`LabStorage`). Accès : `developers,famille,amis`.
 **Tâches :**
@@ -99,6 +99,44 @@ explication sur la page projet (`to_do_atelier_3d.md`, « correctif immédiat »
 - [x] `test_lab_ai_identite` (empreintes du gabarit) et `test_enregistrer_ia` (dont définition exactement I4, réglages absents)
 - [x] Démarrage réel (image existante, clone monté, faux oauth-hub) : définition acceptée, refusée, compte de service absent — gunicorn démarre dans les trois cas
 **Vérifié le :** 2026-12-13 — `chantiers/tests/essai.sh` sur le clone : 217 tests OK (1 échec attendu) ; démarrage réel des trois cas. Non déployé ; oauth-hub doit connaître la sorte `recon3d` et lister atelier-3d dans `OAUTH_HUB_AI_APPS`.
+
+## Lot 7 — Reconstruction sur le Modal de l'utilisateur, image allégée   ·   statut : livré
+**Objectif :** la reconstruction (COLMAP + OpenMVS) calcule sur le GPU L4 du compte Modal de celui
+qui la lance (service `recon3d` d'oauth-hub), plus sur les 2 vCPU du lab ; l'image ne compile plus
+COLMAP ni OpenMVS (chantier `atelier-3d-modal`, contrat v2, interface I5 ; lots 2 et 3 de son étude).
+**Constat :**
+- [C] Mesure réelle par oauth-hub le 2026-12-14 : 11 photos, calcul 12,8 s sur L4 contre 277 s sur le
+  CPU du lab, 82 s du lancement à la fin (dépôt et attente d'un GPU compris).
+- [C] Verrou global « un job lourd à la fois » et worker à `--concurrency=1` : une reconstruction qui
+  attend Modal aurait bloqué tous les autres jobs.
+**Tâches :**
+- [x] `api/lab_ai_jobs.py` : client du service `recon3d` (I3 v1) — clé redemandée à chaque requête
+  (`on_behalf_of=<sub>`), 503 réessayé 600 s, aucune redirection, retour borné (noms sur liste fermée,
+  tailles), erreurs en `LabAIError` ; `lab_ai.py` inchangé (identique au gabarit)
+- [x] `run_reconstruction` : redimensionne, dépose, lance, suit toutes les 10 s (progression et message
+  français par étape), rapatrie poses (TXT) et PLY texturé, même résultat en base qu'avant ; travail
+  distant toujours supprimé, dossier de travail aussi ; texture du PLY lue dans ce dossier seulement
+- [x] Lancement : `sub` du lanceur dans `Job.params` (jamais rendu par l'API), refus `LabAIError.as_dict()`
+  **avant** toute création de Job si l'IA n'est pas prête ; une reconstruction par utilisateur (verrou
+  `pg_advisory_xact_lock` par `sub`) ; hors du verrou global, qui ignore les reconstructions
+- [x] File Celery `reconstruction`, service compose `worker-distant` (`--concurrency=2`) ; `worker` sur
+  la file par défaut ; au redémarrage, chaque worker ne libère que ses jobs (le distant fait supprimer le
+  travail distant)
+- [x] `GET /api/ai-status/` ; écran : bandeau d'état, `<app-ai-error>`, phrase sur l'envoi des photos
+  (composants `shared/lab-ai/` copiés du gabarit)
+- [x] Dockerfile sans COLMAP, OpenMVS, Eigen/CGAL/VCG ni leurs dépendances apt (bibliothèques gardées
+  vérifiées par `ldd`/`dpkg -S` sur l'ancienne image) ; estimation de durée recalée sur la mesure GPU
+**Tests à passer avant de clore le lot :**
+- [x] `test_reconstruction_modal.py` (faux service I3, faux oauth-hub) : succès, échec distant borné,
+  IA pas prête / budget / service absent ⇒ refus sans Job, démarrage à froid, calcul trop long,
+  activation retirée en cours de route, sorties manquantes ou hors liste, travail distant supprimé dans
+  tous les cas, deux lancements simultanés du même utilisateur ⇒ un seul job, un job CAO pendant une
+  reconstruction, deux workers
+- [x] `ng build` et test Node des composants `lab-ai`
+- [ ] En réel, après construction de l'image : une reconstruction de bout en bout avec un compte dont
+  l'IA est prête, puis un job CAO lancé pendant une reconstruction
+**Vérifié le :** 2026-12-14 — `chantiers/tests/essai.sh` sur le clone : 247 tests OK (1 échec attendu) ;
+`ng build` vert, test Node 9/9. Non déployé (image à reconstruire entièrement).
 
 ## Mise en service — chantier « failles » (2026-11-01)
 Les mentions « non déployé » ci-dessus datent d'avant cette mise en service. Image construite pendant

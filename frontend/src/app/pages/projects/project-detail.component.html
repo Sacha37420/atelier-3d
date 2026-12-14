@@ -253,7 +253,7 @@
             <div class="bar"><div class="fill" [style.width.%]="job.progress"></div></div>
             <p class="job-message">{{ job.message || 'En cours…' }} ({{ job.progress }}%)</p>
           </div>
-        } @else if (activeJob(); as job) {
+        } @else if (activeHeavyJob(); as job) {
           <p class="hint">Un autre job lourd est en cours pour l'atelier — un seul à la fois, tous modules confondus.</p>
         } @else {
           <button type="button" class="btn-primary" [disabled]="assembling() || cadConstraints().length === 0" (click)="launchAssemble()">
@@ -289,7 +289,7 @@
       <h3>Méthode d'initialisation du maillage</h3>
       <p class="equivalence-note">
         Trois méthodes strictement équivalentes pour obtenir le premier maillage de ce projet : à partir de
-        <strong>photos</strong> (reconstruction 3D sur ce serveur), en important le résultat de
+        <strong>photos</strong> (reconstruction 3D sur votre compte Modal), en important le résultat de
         <strong>photos client</strong> (photogrammétrie faite par le client avec son propre logiciel), ou par
         <strong>conception CAO</strong> (sketchs + opérations). Dans les trois cas, le résultat est un maillage
         utilisable ensuite exactement de la même façon (Impression 3D, Mouvements, Bâtiments) — l'une peut
@@ -352,14 +352,13 @@
       <!-- ── Reconstruction ───────────────────────────────────────────────────── -->
       <section class="card">
         <h3>Reconstruction</h3>
+        <app-ai-status-banner />
 
         @if (activeReconstructionJob(); as job) {
           <div class="job-progress">
             <div class="bar"><div class="fill" [style.width.%]="job.progress"></div></div>
             <p class="job-message">{{ job.message || 'En cours…' }} ({{ job.progress }}%)</p>
           </div>
-        } @else if (activeJob(); as job) {
-          <p class="hint">Un job lourd est en cours pour l'atelier — un seul à la fois, tous modules confondus.</p>
         } @else {
           <div class="presets">
             @for (p of presets; track p) {
@@ -391,9 +390,11 @@
           >
             {{ launching() ? 'Lancement…' : 'Lancer la reconstruction' }}
           </button>
+          <p class="hint">{{ reconstructionModalNotice }}</p>
           @if (project.photo_count < 3) {
             <p class="hint">Au moins 3 photos sont nécessaires.</p>
           }
+          <app-ai-error [error]="reconstructionError()" />
         }
 
         @if (lastFinishedJob(); as job) {
@@ -573,7 +574,7 @@
             <div class="bar"><div class="fill" [style.width.%]="job.progress"></div></div>
             <p class="job-message">{{ job.message || 'En cours…' }} ({{ job.progress }}%)</p>
           </div>
-        } @else if (activeJob(); as job) {
+        } @else if (activeHeavyJob(); as job) {
           <p class="hint">Un autre job lourd est en cours pour l'atelier — un seul à la fois, tous modules confondus.</p>
         } @else {
           <label class="btn-primary" [class.disabled]="importingMesh()">
@@ -937,7 +938,7 @@
             <div class="bar"><div class="fill" [style.width.%]="job.progress"></div></div>
             <p class="job-message">{{ job.message || 'En cours…' }} ({{ job.progress }}%)</p>
           </div>
-        } @else if (activeJob(); as job) {
+        } @else if (activeHeavyJob(); as job) {
           <p class="hint">Un autre job lourd est en cours pour l'atelier — un seul à la fois, tous modules confondus.</p>
         } @else {
           <div class="field-row">

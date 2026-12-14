@@ -15,8 +15,8 @@ networks:
     driver: bridge
 
 volumes:
-  # Répertoire de travail des jobs (bases COLMAP, nuages de points denses,
-  # images redimensionnées) — plusieurs Go par job, mais purement transitoire.
+  # Répertoire de travail des jobs (images redimensionnées avant envoi à Modal,
+  # résultat rapatrié, intermédiaires CAO) — purement transitoire.
   # NON 'external' à dessein (même raisonnement que `downloads` de robot-lab,
   # cf. CLAUDE.md) : clean2.sh peut le vider sans rien perdre, ces fichiers
   # n'ont aucune valeur une fois le job terminé. Les photos/maillages durables
@@ -64,11 +64,12 @@ services:
     container_name: atelier-3d-worker
     restart: unless-stopped
     env_file: .env
-    # Un seul job lourd actif à la fois pour toute l'app (verrou global, cf.
-    # to_do_3D.md) : concurrency=1 est le filet de sécurité derrière le verrou
-    # applicatif DB posé dans ReconstructionLaunchView. Le CPU (2 vCPU) est
-    # partagé avec le reste du lab.
-    command: celery -A config worker --loglevel=info --concurrency=1
+    # Jobs calculés sur le serveur (CAO, assemblage, réparation, façade, import de
+    # maillage) : un seul à la fois pour toute l'app (verrou global applicatif posé
+    # dans les vues, cf. views._heavy_job_active) ; concurrency=1 en est le filet.
+    # Le CPU (2 vCPU) est partagé avec le reste du lab. File par défaut seulement :
+    # les reconstructions ont la leur (worker-distant ci-dessous).
+    command: celery -A config worker --loglevel=info --concurrency=1 -Q celery -n principal@%h
     depends_on:
       redis:
         condition: service_healthy
@@ -76,6 +77,29 @@ services:
       - sso-net   # pour obtenir un token du compte de service (keycloak:8080) —
                   # storage-backend, lui, est déjà atteignable via dev-net ci-dessous
       - dev-net   # pour atteindre l'instance Postgres partagée et storage-backend
+      - atelier3d-net
+    volumes:
+      - atelier3d-scratch:/app/scratch
+
+  # Reconstructions (chantier atelier-3d-modal, I5) : le calcul se fait sur le GPU du
+  # compte Modal de chaque utilisateur ; ce worker ne fait que redimensionner, déposer,
+  # suivre (plusieurs minutes d'attente) et rapatrier le résultat. File à part pour
+  # qu'une reconstruction en cours ne bloque jamais un autre job ; deux à la fois (une
+  # seule par utilisateur, cf. ReconstructionLaunchView). Même image, mêmes réseaux et
+  # variables que `worker` (sso-net : Keycloak et oauth-hub-backend ; sortie vers
+  # *.modal.run par le pont par défaut des réseaux non internes).
+  worker-distant:
+    build: ./backend
+    container_name: atelier-3d-worker-distant
+    restart: unless-stopped
+    env_file: .env
+    command: celery -A config worker --loglevel=info --concurrency=2 -Q reconstruction -n distant@%h
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - sso-net
+      - dev-net
       - atelier3d-net
     volumes:
       - atelier3d-scratch:/app/scratch

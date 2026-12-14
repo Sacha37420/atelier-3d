@@ -1,21 +1,19 @@
 """
-Job RECONSTRUCTION : COLMAP (SfM, poses caméra) -> OpenMVS (densify, mesh, texture).
+Tâches Celery d'atelier-3d.
 
-Pipeline et correctifs repris tels quels du spike technique Lot 0
-(dev/atelier-3d-spike/, voir aussi la mémoire atelier-3d-lot0-spike-findings) :
-  - `--SiftExtraction.use_gpu 0` / `--SiftMatching.use_gpu 0` sont obligatoires
-    même en build CUDA_ENABLED=OFF : sans ça COLMAP tente un contexte OpenGL et
-    abort() immédiatement en environnement headless.
-  - `TextureMesh` doit recevoir `-m <mesh>.ply` explicitement : son nom de
-    fichier mesh déduit par défaut ne correspond pas à ce que produit
-    `ReconstructMesh` (suffixe `_mesh` absent de la déduction), sinon échec
-    silencieux (exit 1, zéro log).
-  - Le bug `_FORTIFY_SOURCE` d'OpenMVS (`Util::formatTime`) est corrigé à la
-    compilation (backend/Dockerfile), rien à faire ici.
+Job RECONSTRUCTION (chantier atelier-3d-modal, I5) : COLMAP (SfM, poses caméra) puis OpenMVS
+(densify, mesh, texture) ne tournent plus sur le serveur du lab mais sur le GPU du compte Modal
+de l'utilisateur qui lance (service `recon3d`, client `api/lab_ai_jobs.py`). La tâche
+redimensionne les photos, les dépose, lance, suit l'état toutes les 10 s, récupère le maillage
+texturé et les poses, puis termine ici exactement comme avant (poses → Photo.camera_pose,
+PLY + glTF → storage, Mesh versionné). Elle tourne dans la file `reconstruction`, servie par le
+worker `worker-distant` : une reconstruction qui attend Modal ne bloque aucun autre job.
+
+Les correctifs du pipeline (drapeaux GPU de COLMAP, `TextureMesh -m`, `_FORTIFY_SOURCE`
+d'OpenMVS) vivent désormais dans le gabarit `recon3d` d'oauth-hub, qui les applique.
 """
 import os
-import re
-import subprocess
+import shutil
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -23,7 +21,6 @@ from pathlib import Path
 import numpy as np
 import trimesh
 from celery import shared_task
-from celery.signals import worker_ready
 from celery.signals import worker_ready
 from trimesh.resolvers import FilePathResolver
 from django.core.files import File
@@ -33,7 +30,7 @@ from PIL import Image, ImageOps
 import build123d as bd
 
 from . import cad_assemble as cad_assemble_module
-from . import storage_backend, storage_client
+from . import lab_ai, lab_ai_jobs, storage_backend, storage_client
 from . import cad_build as cad_build_module
 from . import facade as facade_module
 from . import repair as repair_module
@@ -44,6 +41,9 @@ from .reconstruction import PRESETS, DEFAULT_PRESET
 #: Message d'un job interrompu par storage : l'erreur d'origine (requests) porte
 #: l'adresse interne de storage, et `Job.message` est lu par tout membre du projet.
 STORAGE_FAILURE_MESSAGE = 'Échec : storage injoignable ou en erreur. Relancez le job dans quelques instants.'
+
+#: File Celery des reconstructions (CELERY_TASK_ROUTES, service compose `worker-distant`).
+RECONSTRUCTION_QUEUE = 'reconstruction'
 
 
 def _failure_message(exc: Exception) -> str:
@@ -57,13 +57,13 @@ class ReconstructionError(Exception):
 
 
 class WorkdirResolver(FilePathResolver):
-    """Fichiers compagnons d'un maillage importé (.mtl, .bin, textures) : lus
-    dans le répertoire de travail du job, jamais ailleurs.
+    """Fichiers compagnons d'un maillage (.mtl, .bin, textures) : lus dans le répertoire de
+    travail du job, jamais ailleurs.
 
-    Un glTF ou un OBJ envoyé par l'utilisateur désigne ses compagnons par un
-    chemin libre ; le résolveur par défaut de trimesh 4.x le suivait tel quel
-    (chemin absolu, `../`) et versait le fichier lu dans le maillage rendu.
-    `requirements.txt` admet encore trimesh 4 : la borne est tenue ici."""
+    Un glTF ou un OBJ envoyé par l'utilisateur — ou le PLY texturé rendu par le service de
+    calcul (`comment TextureFile …`) — désigne ses compagnons par un chemin libre ; le résolveur
+    par défaut de trimesh 4.x le suivait tel quel (chemin absolu, `../`) et versait le fichier
+    lu dans le maillage rendu. `requirements.txt` admet encore trimesh 4 : la borne est tenue ici."""
 
     def __init__(self, source, root=None):
         super().__init__(source)
@@ -81,27 +81,19 @@ class WorkdirResolver(FilePathResolver):
         raise FileNotFoundError(f'Fichier compagnon introuvable dans l’envoi : {name}')
 
 
-def _run(cmd: list) -> None:
-    result = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise ReconstructionError(
-            f"{cmd[0]} a échoué : {result.stderr.strip()[-1500:] or result.stdout.strip()[-1500:]}"
-        )
-
-
 def _copy_resized(src, dst: Path, max_size: int) -> None:
-    """Écrit dans `dst` une version redimensionnée de `src`.
+    """Écrit dans `dst` (JPEG) une version redimensionnée de `src`.
 
     `src` est un objet fichier ouvert, plus un chemin : les photos sont lues
     depuis storage (cf. api/storage_backend.py), il n'existe plus de chemin
     local d'où les lire. `dst`, en revanche, reste local — c'est le répertoire
-    de travail du job, que COLMAP va parcourir.
+    de travail du job, d'où les photos partent vers le service de calcul.
     """
     img = Image.open(src)
     img = ImageOps.exif_transpose(img)
     if max(img.size) > max_size:
         img.thumbnail((max_size, max_size), Image.LANCZOS)
-    img.convert('RGB').save(dst, quality=95)
+    img.convert('RGB').save(dst, format='JPEG', quality=95)
 
 
 def _parse_images_txt(images_txt: Path) -> dict:
@@ -126,10 +118,9 @@ def _parse_cameras_txt(cameras_txt: Path) -> dict:
     cameras.txt COLMAP : une ligne par caméra, 'CAMERA_ID MODEL WIDTH HEIGHT PARAMS[]'.
     Persisté depuis le Lot 4 (module Bâtiments, cf. facade.py) qui reprojette les
     faces du maillage vers chaque photo — a besoin des intrinsèques, pas
-    seulement de la pose, pour ça. `feature_extractor` est appelé avec
-    `--ImageReader.single_camera 1` (un seul jeu d'intrinsèques partagé par
-    toutes les photos du projet) et `--ImageReader.camera_model SIMPLE_RADIAL`
-    (params = [f, cx, cy, k]) — cf. run_reconstruction ci-dessous.
+    seulement de la pose, pour ça. Le service `recon3d` appelle `feature_extractor`
+    avec `--ImageReader.single_camera 1` et `--ImageReader.camera_model SIMPLE_RADIAL`
+    (params = [f, cx, cy, k]), comme le faisait ce fichier avant le passage sur Modal.
     """
     cameras = {}
     for line in cameras_txt.read_text().splitlines():
@@ -146,60 +137,31 @@ def _parse_cameras_txt(cameras_txt: Path) -> dict:
     return cameras
 
 
-def _select_best_sparse_model(sparse_dir: Path) -> Path:
-    """
-    `colmap mapper` peut produire plusieurs modèles candidats (sparse/0, sparse/1, ...)
-    quand les photos ne se connectent pas toutes en une seule reconstruction — rien ne
-    garantit que le modèle 0 soit le plus complet. Vérifié sur un jeu de test réel (18
-    photos d'un bâtiment, recouvrement irrégulier entre prises consécutives) : sparse/1
-    contenait 10 images enregistrées contre 6 pour sparse/0, silencieusement ignoré par
-    une version antérieure de ce pipeline qui lisait toujours sparse/0 — la moitié des
-    données utilisables (dont toute une autre façade) était perdue avant même OpenMVS.
-    On choisit ici le modèle avec le plus d'images enregistrées via `colmap model_analyzer`.
-    """
-    candidates = sorted(d for d in sparse_dir.iterdir() if d.is_dir() and d.name.isdigit())
-    if not candidates:
-        raise ReconstructionError(
-            "Aucune reconstruction exploitable : trop peu de recouvrement entre les photos, "
-            "ou objet/scène insuffisamment texturé pour le SfM. Reprendre des photos avec "
-            "davantage de recouvrement entre prises de vue consécutives."
-        )
-    best_dir, best_count = candidates[0], -1
-    for candidate in candidates:
-        result = subprocess.run(
-            ['colmap', 'model_analyzer', '--path', str(candidate)],
-            capture_output=True, text=True,
-        )
-        match = re.search(r'Registered images:\s*(\d+)', result.stdout + result.stderr)
-        count = int(match.group(1)) if match else 0
-        if count > best_count:
-            best_dir, best_count = candidate, count
-    return best_dir
-
-
-def _record_camera_poses(model_dir: Path, photos: list) -> None:
-    txt_out = model_dir.parent / f'{model_dir.name}_txt'
-    txt_out.mkdir(parents=True, exist_ok=True)
-    _run(['colmap', 'model_converter',
-          '--input_path', model_dir, '--output_path', txt_out, '--output_type', 'TXT'])
-    registered = _parse_images_txt(txt_out / 'images.txt')
-    cameras = _parse_cameras_txt(txt_out / 'cameras.txt')
-    for photo in photos:
-        pose = registered.get(Path(photo.file.name).name)
+def _record_camera_poses(txt_dir: Path, photos_by_name: dict) -> None:
+    """Poses du modèle SfM retenu par le service (le plus fourni), déjà converti en TXT
+    (`cameras.txt`, `images.txt`). `photos_by_name` : nom déposé → Photo. Le fichier vient
+    d'un service distant : illisible ⇒ erreur au message fixe."""
+    try:
+        registered = _parse_images_txt(txt_dir / 'images.txt')
+        cameras = _parse_cameras_txt(txt_dir / 'cameras.txt')
+    except (ValueError, IndexError, UnicodeDecodeError, OSError):
+        raise ReconstructionError('Poses caméra illisibles dans le résultat du calcul.') from None
+    photos = list(photos_by_name.values())
+    for name, photo in photos_by_name.items():
+        pose = registered.get(name)
         if pose is not None:
             # Intrinsèques dénormalisées directement dans le JSON de la pose —
-            # module Bâtiments (Lot 4) : évite de dépendre du répertoire de
-            # travail COLMAP brut (jamais nettoyé mais pas modélisé), la
-            # reprojection ne lit ensuite plus que Photo.camera_pose.
+            # module Bâtiments (Lot 4) : la reprojection ne lit ensuite plus que
+            # Photo.camera_pose.
             pose['intrinsics'] = cameras.get(pose['camera_id'])
         photo.camera_pose = pose
     Photo.objects.bulk_update(photos, ['camera_pose'])
 
 
 def _save_mesh_result(project, job, textured_ply: Path, dense_dir: Path) -> Mesh:
-    import trimesh
-
-    geom = trimesh.load(str(textured_ply), process=False)
+    # Textures lues dans `dense_dir` seulement : le PLY vient du service de calcul.
+    geom = trimesh.load(str(textured_ply), process=False,
+                        resolver=WorkdirResolver(str(textured_ply), root=dense_dir))
     version = (project.meshes.aggregate(v=Max('version'))['v'] or 0) + 1
     mesh = Mesh(project=project, job=job, version=version)
 
@@ -222,78 +184,127 @@ def _save_mesh_result(project, job, textured_ply: Path, dense_dir: Path) -> Mesh
     return mesh
 
 
+# ── Reconstruction sur le service `recon3d` (Modal de l'utilisateur) ───────────
+
+#: Sondage de l'état du travail distant.
+POLL_INTERVAL_S = 10
+#: Le calcul distant est borné à 7 200 s (I3) ; au-delà de ce délai depuis le lancement
+#: (file d'attente d'un GPU comprise), le job est abandonné et le travail distant supprimé.
+REMOTE_DEADLINE_S = 7200 + 900
+#: `error` d'I3 : « <étape> a échoué » + au plus 1 500 caractères ; recopié borné.
+REMOTE_ERROR_MAX = 1700
+
+STEP_MESSAGES = {
+    'feature_extractor': "Extraction des points d'intérêt (SIFT)…",
+    'exhaustive_matcher': 'Mise en correspondance des photos…',
+    'mapper': 'Reconstruction des poses caméra (SfM)…',
+    'image_undistorter': 'Undistortion des images…',
+    'InterfaceCOLMAP': 'Conversion vers OpenMVS…',
+    'DensifyPointCloud': 'Densification du nuage de points…',
+    'ReconstructMesh': 'Reconstruction du maillage…',
+    'TextureMesh': 'Texturage du maillage…',
+}
+WAITING_MESSAGE = "En attente d'une machine de calcul (GPU) sur votre compte Modal…"
+STARTING_MESSAGE = 'Démarrage du calcul…'
+REQUIRED_OUTPUTS = ('scene_dense_texture.ply', 'cameras.txt', 'images.txt')
+NO_RESULT_MESSAGE = (
+    "Aucune reconstruction exploitable : trop peu de recouvrement entre les photos, "
+    "ou objet/scène insuffisamment texturé pour le SfM. Reprendre des photos avec "
+    "davantage de recouvrement entre prises de vue consécutives."
+)
+
+
+def _remote_failure_message(error) -> str:
+    if not isinstance(error, str) or not error.strip():
+        return 'Échec de la reconstruction sur le service de calcul.'
+    return f'Échec de la reconstruction : {error.strip()[:REMOTE_ERROR_MAX]}'
+
+
+def _forget_remote_job(job: Job) -> None:
+    job.params = {k: v for k, v in job.params.items() if k != 'remote_job_id'}
+    job.save(update_fields=['params'])
+
+
 @shared_task(bind=True)
 def run_reconstruction(self, job_id: int):
     job = Job.objects.select_related('project').get(pk=job_id)
+    if job.status != Job.PENDING:
+        # Libéré entre-temps (worker redémarré : liberer_jobs_orphelins) — rien à calculer.
+        return
     job.celery_task_id = self.request.id
     job.save(update_fields=['celery_task_id'])
 
     project = job.project
     preset = PRESETS.get(job.params.get('preset'), PRESETS[DEFAULT_PRESET])
+    sub = job.params.get('sub')
     workdir = storage_backend.scratch_dir('projects', str(project.id), f'work_{job.id}')
     images_dir = workdir / 'images'
     dense_dir = workdir / 'dense'
 
+    remote_id = None
     start = time.monotonic()
     try:
         job.set_state(status=Job.RUNNING, progress=2, message="Préparation des photos…")
-        images_dir.mkdir(parents=True, exist_ok=True)
+        if not isinstance(sub, str) or not sub:
+            raise ReconstructionError(
+                "Reconstruction sans compte Modal associé : relancez-la."
+            )
         photos = list(project.photos.order_by('order'))
-        if len(photos) < 3:
+        if len(photos) < lab_ai_jobs.MIN_PHOTOS:
             raise ReconstructionError(
                 "Au moins 3 photos sont nécessaires pour lancer une reconstruction."
             )
-        for photo in photos:
+        if len(photos) > lab_ai_jobs.MAX_PHOTOS:
+            raise ReconstructionError(
+                f"Au plus {lab_ai_jobs.MAX_PHOTOS} photos par reconstruction."
+            )
+        images_dir.mkdir(parents=True, exist_ok=True)
+        # Noms de dépôt choisis ici (le nom d'une Photo est libre ; celui d'un dépôt I3 est
+        # sur liste fermée) : les poses rendues sont rattachées par ce nom.
+        photos_by_name = {}
+        for i, photo in enumerate(photos):
+            name = f'{i:03d}.jpg'
             with photo.file.open('rb') as source:
-                _copy_resized(source, images_dir / Path(photo.file.name).name,
-                              preset['max_image_size'])
+                _copy_resized(source, images_dir / name, preset['max_image_size'])
+            photos_by_name[name] = photo
 
-        db_path = workdir / 'db.db'
-        job.set_state(progress=5, message="Extraction des points d'intérêt (SIFT)…")
-        _run([
-            'colmap', 'feature_extractor',
-            '--database_path', db_path,
-            '--image_path', images_dir,
-            '--ImageReader.camera_model', 'SIMPLE_RADIAL',
-            '--ImageReader.single_camera', '1',
-            '--SiftExtraction.use_gpu', '0',
-            '--SiftExtraction.max_num_features', preset['max_num_features'],
-        ])
+        job.set_state(progress=3, message='Envoi des photos à votre compte Modal…')
+        remote_id = lab_ai_jobs.create(sub, len(photos_by_name), preset['max_num_features'])
+        job.params = {**job.params, 'remote_job_id': remote_id}
+        job.save(update_fields=['params'])
+        for k, name in enumerate(photos_by_name, start=1):
+            lab_ai_jobs.upload(sub, remote_id, name, (images_dir / name).read_bytes())
+            job.set_state(message=f'Envoi des photos à votre compte Modal ({k}/{len(photos_by_name)})…')
 
-        job.set_state(progress=20, message="Mise en correspondance des photos…")
-        _run(['colmap', 'exhaustive_matcher',
-              '--database_path', db_path, '--SiftMatching.use_gpu', '0'])
+        lab_ai_jobs.start(sub, remote_id)
+        launched = lab_ai_jobs._clock()
+        job.set_state(progress=5, message=WAITING_MESSAGE)
+        while True:
+            st = lab_ai_jobs.state(sub, remote_id)
+            if st['state'] == 'done':
+                break
+            if st['state'] == 'failed':
+                raise ReconstructionError(_remote_failure_message(st['error']))
+            if st['state'] == 'running':
+                message = STEP_MESSAGES.get(st['step'], STARTING_MESSAGE)
+            else:
+                message = WAITING_MESSAGE
+            progress = max(job.progress, min(st['progress'], 95))
+            if (progress, message) != (job.progress, job.message):
+                job.set_state(progress=progress, message=message)
+            if lab_ai_jobs._clock() - launched > REMOTE_DEADLINE_S:
+                raise lab_ai.LabAIError('timeout')
+            lab_ai_jobs._sleep(POLL_INTERVAL_S)
 
-        job.set_state(progress=40, message="Reconstruction des poses caméra (SfM)…")
-        sparse_dir = workdir / 'sparse'
-        sparse_dir.mkdir(parents=True, exist_ok=True)
-        _run(['colmap', 'mapper',
-              '--database_path', db_path, '--image_path', images_dir,
-              '--output_path', sparse_dir])
-        model_dir = _select_best_sparse_model(sparse_dir)
-        _record_camera_poses(model_dir, photos)
-        n_resolved = sum(1 for p in photos if p.pose_resolved)
-
-        job.set_state(progress=50, message="Undistortion des images…")
+        job.set_state(progress=96, message='Récupération du résultat…')
+        outputs = [o['name'] for o in st['outputs']]
+        if not all(name in outputs for name in REQUIRED_OUTPUTS):
+            raise ReconstructionError(NO_RESULT_MESSAGE)
         dense_dir.mkdir(parents=True, exist_ok=True)
-        _run(['colmap', 'image_undistorter',
-              '--image_path', images_dir, '--input_path', model_dir,
-              '--output_path', dense_dir, '--output_type', 'COLMAP'])
-
-        job.set_state(progress=55, message="Conversion vers OpenMVS…")
-        scene_mvs = dense_dir / 'scene.mvs'
-        _run(['InterfaceCOLMAP', '-w', dense_dir, '-i', dense_dir, '-o', scene_mvs])
-
-        job.set_state(progress=60, message="Densification du nuage de points…")
-        _run(['DensifyPointCloud', scene_mvs, '-w', dense_dir])
-
-        job.set_state(progress=85, message="Reconstruction du maillage…")
-        scene_dense = dense_dir / 'scene_dense.mvs'
-        _run(['ReconstructMesh', scene_dense, '-w', dense_dir])
-
-        job.set_state(progress=92, message="Texturage du maillage…")
-        mesh_ply = dense_dir / 'scene_dense_mesh.ply'
-        _run(['TextureMesh', scene_dense, '-m', mesh_ply, '-w', dense_dir])
+        for name in outputs:
+            lab_ai_jobs.download(sub, remote_id, name, dense_dir)
+        _record_camera_poses(dense_dir, photos_by_name)
+        n_resolved = sum(1 for p in photos if p.pose_resolved)
 
         job.set_state(progress=97, message="Export du résultat…")
         textured_ply = dense_dir / 'scene_dense_texture.ply'
@@ -317,6 +328,18 @@ def run_reconstruction(self, job_id: int):
         )
     except Exception as exc:
         job.set_state(status=Job.ERROR, message=_failure_message(exc))
+    finally:
+        # Toujours : le travail distant (photos, maillage) ne reste jamais chez Modal,
+        # ni les intermédiaires ici.
+        if remote_id is not None and lab_ai_jobs.delete(sub, remote_id):
+            _forget_remote_job(job)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+@shared_task
+def supprimer_travail_distant(sub: str, remote_job_id: str):
+    """Suppression d'un travail distant laissé par un job interrompu (worker redémarré)."""
+    lab_ai_jobs.delete(sub, remote_job_id)
 
 
 @shared_task(bind=True)
@@ -414,8 +437,8 @@ def run_mesh_import(self, job_id: int):
 def run_repair(self, job_id: int):
     """
     Job REPAIR (Lot 2, module Impression 3D) : réparation watertight + décimation
-    du dernier maillage du projet, via `repair.repair_mesh()`. Même verrou global
-    que RECONSTRUCTION (posé côté vue, cf. RepairLaunchView).
+    du dernier maillage du projet, via `repair.repair_mesh()`. Verrou global des
+    jobs du serveur (posé côté vue, cf. RepairLaunchView).
     """
     job = Job.objects.select_related('project').get(pk=job_id)
     job.celery_task_id = self.request.id
@@ -806,12 +829,43 @@ def run_cad_assemble(self, job_id: int):
         job.set_state(status=Job.ERROR, message=_failure_message(exc))
 
 
+def _consumed_queues(sender):
+    """Files servies par le worker qui démarre (`-Q`), ou None si on ne sait pas les lire."""
+    try:
+        return set(sender.app.amqp.queues.consume_from)
+    except (AttributeError, TypeError):
+        return None
+
+
 @worker_ready.connect
 def liberer_jobs_orphelins(sender=None, **kwargs):
-    """Au démarrage du worker aucun job ne tourne réellement : ceux restés
-    PENDING/RUNNING (redéploiement pendant un calcul) passent en ERROR, sinon
-    le verrou global répond 409 à tout le monde."""
-    return Job.objects.filter(status__in=[Job.PENDING, Job.RUNNING]).update(
+    """Au démarrage d'un worker aucun de SES jobs ne tourne réellement : ceux restés
+    PENDING/RUNNING (redéploiement pendant un calcul) passent en ERROR, sinon le verrou
+    répond 409 à tout le monde.
+
+    Deux workers (docker-compose.yml) : `worker-distant` (file `reconstruction`) ne libère que
+    les reconstructions, `worker` (file par défaut) que les autres jobs — redémarrer l'un ne
+    touche jamais un calcul de l'autre. Une reconstruction libérée fait supprimer son travail
+    distant (tâche `supprimer_travail_distant`, réessais du démarrage à froid compris)."""
+    queues = _consumed_queues(sender)
+    orphans = Job.objects.filter(status__in=[Job.PENDING, Job.RUNNING])
+    if queues is not None:
+        if RECONSTRUCTION_QUEUE not in queues:
+            orphans = orphans.exclude(kind=Job.RECONSTRUCTION)
+        elif len(queues) == 1:
+            orphans = orphans.filter(kind=Job.RECONSTRUCTION)
+    remote = [
+        (p.get('sub'), p.get('remote_job_id'))
+        for p in orphans.filter(kind=Job.RECONSTRUCTION).values_list('params', flat=True)
+        if isinstance(p, dict) and p.get('sub') and p.get('remote_job_id')
+    ]
+    freed = orphans.update(
         status=Job.ERROR,
         message='Interrompu par le redémarrage du worker : relancez le calcul.',
     )
+    for sub, remote_id in remote:
+        try:
+            supprimer_travail_distant.delay(sub, remote_id)
+        except Exception:   # courtier injoignable : le service purge après 24 h
+            pass
+    return freed

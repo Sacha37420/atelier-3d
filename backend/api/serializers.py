@@ -35,11 +35,20 @@ class PhotoSerializer(serializers.ModelSerializer):
 
 
 class JobSerializer(serializers.ModelSerializer):
+    # `sub` (qui paie le calcul) et l'identifiant du travail distant restent côté serveur :
+    # un job est lu par tout membre du projet.
+    params = serializers.SerializerMethodField()
+
     class Meta:
         model = Job
         fields = ['id', 'project', 'kind', 'status', 'progress', 'message', 'params',
                   'duration_seconds', 'created_at', 'updated_at']
         read_only_fields = fields
+
+    PRIVATE_PARAMS = ('sub', 'remote_job_id')
+
+    def get_params(self, job):
+        return {k: v for k, v in (job.params or {}).items() if k not in self.PRIVATE_PARAMS}
 
 
 class MeshSerializer(serializers.ModelSerializer):

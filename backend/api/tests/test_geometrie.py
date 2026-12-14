@@ -17,13 +17,20 @@ from .helpers import boite_ply
 class EstimationsTests(SimpleTestCase):
 
     def test_reconstruction_calee_sur_la_mesure_de_reference(self):
-        # 18 photos de 2816 px : 1071 s mesurées (Lot 0). Même jeu, même résolution → même durée.
+        # 18 photos de 2816 px : 1071 s mesurées sur CPU (Lot 0), compté 10 fois plus vite sur
+        # GPU (21 mesuré le 2026-12-14), + dépôt (4 s par photo de 1200 px) + 60 s de démarrage.
         avec_reference = {**reconstruction.PRESETS, 'reference': {'max_image_size': 2816}}
+        depot = lambda n: 4 * n * (2816 / 1200) ** 2
         with mock.patch.dict(reconstruction.PRESETS, avec_reference):
-            self.assertAlmostEqual(reconstruction.estimate_duration_seconds(18, 'reference'), 1071)
+            self.assertAlmostEqual(reconstruction.estimate_duration_seconds(18, 'reference'),
+                                   60 + depot(18) + 1071 / 10)
             # L'appariement exhaustif croît en n², la densification en n.
             double = reconstruction.estimate_duration_seconds(36, 'reference')
-            self.assertAlmostEqual(double, 4 * 395 + 2 * 662 + 14)
+            self.assertAlmostEqual(double, 60 + depot(36) + (4 * 395 + 2 * 662 + 14) / 10)
+
+    def test_reconstruction_jamais_sous_la_mesure_reelle(self):
+        # 2026-12-14 : 11 photos, « rapide », 82 s du premier appel à la fin (oauth-hub, L4).
+        self.assertGreater(reconstruction.estimate_duration_seconds(11, 'rapide'), 82)
 
     def test_reconstruction_croissante_et_seuil_d_avertissement(self):
         durees = [reconstruction.estimate_duration_seconds(40, p) for p in ('rapide', 'equilibre', 'precis')]
@@ -69,33 +76,12 @@ class SortiesColmapTests(SimpleTestCase):
             7: {'model': 'SIMPLE_RADIAL', 'width': 1200, 'height': 900, 'params': [1000.5, 600.0, 450.0, 0.01]},
         })
 
-    def test_le_modele_qui_enregistre_le_plus_de_photos_est_retenu(self):
-        """sparse/0 n'est pas forcément le plus complet (constaté : 6 images
-        contre 10 dans sparse/1, la moitié des données perdue)."""
-        for nom in ('0', '1', '2', 'journal'):
-            (self.dossier / nom).mkdir()
-        compte = {'0': 6, '1': 10, '2': 3}
-
-        def analyser(commande, **_):
-            self.assertEqual(commande[:2], ['colmap', 'model_analyzer'])
-            return mock.Mock(stdout='', stderr=f'Registered images: {compte[Path(commande[-1]).name]}\n')
-
-        with mock.patch('api.tasks.subprocess.run', side_effect=analyser):
-            self.assertEqual(tasks._select_best_sparse_model(self.dossier).name, '1')
-
-    def test_aucun_modele_erreur_lisible(self):
-        with self.assertRaisesMessage(tasks.ReconstructionError, 'Aucune reconstruction exploitable'):
-            tasks._select_best_sparse_model(self.dossier)
-
-    def test_une_commande_en_echec_rend_la_fin_de_sa_sortie_d_erreur(self):
-        rate = mock.Mock(returncode=1, stdout='', stderr='x' * 3000 + ' FIN')
-        with mock.patch('api.tasks.subprocess.run', return_value=rate):
-            with self.assertRaises(tasks.ReconstructionError) as contexte:
-                tasks._run(['colmap', 'mapper'])
-        message = str(contexte.exception)
-        self.assertTrue(message.startswith('colmap a échoué'))
-        self.assertTrue(message.endswith('FIN'))
-        self.assertLess(len(message), 1600)
+    def test_poses_illisibles_erreur_lisible(self):
+        """images.txt vient du service de calcul (donnée non fiable) : illisible ⇒ message fixe."""
+        (self.dossier / 'images.txt').write_text('1 pas des nombres\n\n')
+        (self.dossier / 'cameras.txt').write_text('')
+        with self.assertRaisesMessage(tasks.ReconstructionError, 'Poses caméra illisibles'):
+            tasks._record_camera_poses(self.dossier, {})
 
 
 class GeometrieTests(SimpleTestCase):

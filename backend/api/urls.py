@@ -1,4 +1,6 @@
 from django.urls import path
+
+from . import lab_ai
 from .views import (
     MeView, ProjectListCreateView, ProjectDetailView,
     ProjectShareListCreateView, ProjectShareDetailView,
@@ -20,6 +22,8 @@ from .views import (
 
 urlpatterns = [
     path('me/',          MeView.as_view()),
+    # État de l'IA (Modal) de l'utilisateur : bandeau de l'écran de reconstruction.
+    path('ai-status/',   lab_ai.status_view),
 
     path('projects/',                              ProjectListCreateView.as_view()),
     path('projects/<int:pk>/',                      ProjectDetailView.as_view()),

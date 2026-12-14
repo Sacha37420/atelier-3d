@@ -1,6 +1,6 @@
 """Outils communs aux tests d'atelier-3d.
 
-Trois simulations, et rien d'autre :
+Cinq simulations, et rien d'autre :
 
 * **Keycloak, côté vérification** — seul le TÉLÉCHARGEMENT du JWKS est remplacé
   par une clé RSA locale ; signature, expiration, `azp`, groupes et e-mail sont
@@ -8,6 +8,11 @@ Trois simulations, et rien d'autre :
 * **Keycloak, côté compte de service, et l'app `storage`** — `FauxStorage`
   remplace `requests.get/post/delete` : tout le code de `api.storage_client` et
   de `api.storage_backend.LabStorage` s'exécute, seul le fil est coupé.
+* **oauth-hub (remise de la clé Modal)** — `FauxHub` remplace `lab_ai._fetch_key` :
+  clé prête, ou l'erreur que rendrait oauth-hub (`LabAIError` : not_ready, budget…).
+* **Le service `recon3d` sur Modal (contrat I3 v1)** — `FauxRecon3d` remplace
+  `requests.request` : création, dépôts, lancement, états successifs, sorties, suppression,
+  démarrage à froid (503), échec distant. Aucun appel réel à Modal ni à oauth-hub.
 * **Le répertoire de travail des jobs** — un dossier temporaire par test
   (`SCRATCH_ROOT`), `/app` étant en lecture seule sous le lanceur.
 """
@@ -30,7 +35,7 @@ from django.core.cache import cache
 from django.test import override_settings
 from rest_framework.test import APIClient
 
-from api import storage_client
+from api import lab_ai, lab_ai_jobs, storage_client
 from api.authentication import KeycloakJWTAuthentication
 from api.models import (
     CadAssemblyConstraint, CadAssemblyInstance, Mesh, Project, ProjectShare,
@@ -91,6 +96,9 @@ class FausseReponse:
 
     def json(self):
         return self._data
+
+    def close(self):
+        pass
 
     def iter_content(self, chunk_size=65536):
         for i in range(0, len(self.content), chunk_size):
@@ -225,6 +233,128 @@ class FauxStorage:
         raise AssertionError(f'route storage non simulée : {verbe} {chemin}')
 
 
+# ── Faux oauth-hub (remise de clé) ────────────────────────────────────────────
+SUB_ALICE = 'sub-alice'      # `sub` des jetons de client_de()
+SUB_BOB = 'sub-bob'
+RECON3D_URL = 'https://compte--lab-atelier-3d-recon3d-server.modal.run'
+
+
+class FauxHub:
+    """`lab_ai._fetch_key` : `erreurs[sub]` = (code, state) ⇒ `LabAIError`, sinon clé prête.
+    `appels` : la liste des `sub` pour qui une clé a été demandée."""
+
+    def __init__(self):
+        self.erreurs: dict[str, tuple] = {}
+        self.sans_recon3d = False
+        self.appels: list[str] = []
+
+    def brancher(self, cas) -> 'FauxHub':
+        patcher = mock.patch.object(lab_ai, '_fetch_key', side_effect=self._cle)
+        patcher.start()
+        cas.addCleanup(patcher.stop)
+        return self
+
+    def _cle(self, user_token, on_behalf_of=None):
+        assert user_token is None and on_behalf_of, 'clé demandée hors on_behalf_of'
+        self.appels.append(on_behalf_of)
+        if on_behalf_of in self.erreurs:
+            raise lab_ai.LabAIError(*self.erreurs[on_behalf_of])
+        endpoints = {} if self.sans_recon3d else {'recon3d': RECON3D_URL}
+        return {'key_id': f'wk-{on_behalf_of}', 'key_secret': 'ws-secret', 'endpoints': endpoints}
+
+
+# ── Faux service recon3d (I3 v1) ──────────────────────────────────────────────
+class FauxRecon3d:
+    """Le service `recon3d` en mémoire. `etats` : suite d'objets (state, step, progress) rendus
+    aux sondages successifs ; le dernier se répète. `sorties` : {nom: octets} en `done`.
+    `froid` : nombre de 503 à rendre avant de répondre (démarrage à froid), toutes routes.
+    `echec` : texte `error` d'un travail `failed`. `appels` : (verbe, chemin, clé utilisée)."""
+
+    def __init__(self):
+        self.travaux: dict[str, dict] = {}
+        self.appels: list[tuple[str, str, str]] = []
+        self.etats = [('queued', None, 0), ('running', 'feature_extractor', 10),
+                      ('running', 'DensifyPointCloud', 60), ('done', None, 100)]
+        self.sorties: dict[str, bytes] = {}
+        self.froid = 0
+        self.echec = None
+        self.registered = 3
+        self.supprimes: list[str] = []
+        self.panne_suppression = False
+        self._sondages = 0
+        self._n = 0
+
+    def brancher(self, cas) -> 'FauxRecon3d':
+        patcher = mock.patch.object(lab_ai_jobs.requests, 'request', side_effect=self._servir)
+        patcher.start()
+        cas.addCleanup(patcher.stop)
+        return self
+
+    def actifs(self) -> list:
+        return [i for i in self.travaux if i not in self.supprimes]
+
+    def _servir(self, verbe, url, headers=None, json=None, data=None, timeout=None,
+                allow_redirects=True, stream=False, **_):
+        assert allow_redirects is False, 'redirection suivie'
+        assert url.startswith(RECON3D_URL + '/v1/'), f'appel réseau inattendu : {verbe} {url}'
+        chemin = url[len(RECON3D_URL):]
+        self.appels.append((verbe, chemin, (headers or {}).get('Modal-Key')))
+        if (headers or {}).get('Modal-Secret') != 'ws-secret':
+            return FausseReponse(401, {'detail': 'clé refusée'})
+        if self.froid > 0:
+            self.froid -= 1
+            return FausseReponse(503, {'detail': 'démarrage'})
+        if verbe == 'POST' and chemin == '/v1/jobs':
+            self._n += 1
+            job_id = f'{self._n:032x}'
+            self.travaux[job_id] = {'photos': json['photos'], 'features': json['max_num_features'],
+                                    'entrees': {}, 'state': 'created'}
+            return FausseReponse(201, {'job_id': job_id, 'state': 'created'})
+        m = re.fullmatch(r'/v1/jobs/([0-9a-f]{32})(/.*)?', chemin)
+        travail = self.travaux.get(m.group(1)) if m else None
+        if travail is None or m.group(1) in self.supprimes:
+            return FausseReponse(404, {'detail': 'travail inconnu'})
+        job_id, reste = m.group(1), m.group(2) or ''
+        if verbe == 'PUT' and reste.startswith('/inputs/'):
+            assert headers.get('Content-Type') == 'image/jpeg'
+            travail['entrees'][reste[len('/inputs/'):]] = data
+            return FausseReponse(204)
+        if verbe == 'POST' and reste == '/start':
+            if len(travail['entrees']) != travail['photos']:
+                return FausseReponse(409, {'detail': 'photos manquantes'})
+            travail['state'] = 'queued'
+            return FausseReponse(202, {'state': 'queued'})
+        if verbe == 'GET' and reste == '':
+            etat, etape, progres = self.etats[min(self._sondages, len(self.etats) - 1)]
+            self._sondages += 1
+            if self.echec is not None and etat == 'done':
+                etat = 'failed'
+            travail['state'] = etat
+            return FausseReponse(200, {
+                'job_id': job_id, 'state': etat, 'progress': progres, 'step': etape,
+                'message': 'texte distant', 'photos': travail['photos'],
+                'received': len(travail['entrees']), 'timings_s': {}, 'registered': self.registered,
+                'gpu': 'NVIDIA L4',
+                'outputs': ([{'name': n, 'size': len(o)} for n, o in self.sorties.items()]
+                            if etat == 'done' else []),
+                'error': self.echec if etat == 'failed' else None,
+                'created_at': '2026-12-14T10:00:00Z', 'finished_at': None,
+            })
+        if verbe == 'GET' and reste.startswith('/outputs/'):
+            nom = reste[len('/outputs/'):]
+            if travail['state'] != 'done':
+                return FausseReponse(409, {'detail': 'pas fini'})
+            if nom not in self.sorties:
+                return FausseReponse(404, {'detail': 'inconnu'})
+            return FausseReponse(200, content=self.sorties[nom])
+        if verbe == 'DELETE' and reste == '':
+            if self.panne_suppression:
+                return FausseReponse(500, {'detail': 'panne'})
+            self.supprimes.append(job_id)
+            return FausseReponse(204)
+        raise AssertionError(f'route recon3d non simulée : {verbe} {chemin}')
+
+
 # ── Maillages d'essai (une boîte 1 × 2 × 3 : 8 sommets, 12 faces) ──────────────
 @functools.lru_cache(maxsize=None)
 def boite_ply() -> bytes:
@@ -252,6 +382,8 @@ class LabMixin:
         jwks.start()
         self.addCleanup(jwks.stop)
         self.storage = FauxStorage().brancher(self)
+        self.hub = FauxHub().brancher(self)
+        self.recon3d = FauxRecon3d().brancher(self)
         self._oublier_le_jeton_de_service()
         self.addCleanup(self._oublier_le_jeton_de_service)
         cache.clear()   # compteur du débit des routes publiques
@@ -263,6 +395,7 @@ class LabMixin:
 
     # ── identités ────────────────────────────────────────────────────────────
     def client_de(self, email=ALICE, groups=('developers',), **claims) -> APIClient:
+        claims.setdefault('sub', f'sub-{(email or "anonyme").split("@")[0]}')
         client = APIClient()
         client.credentials(HTTP_AUTHORIZATION=f'Bearer {jeton(email, groups, **claims)}')
         return client

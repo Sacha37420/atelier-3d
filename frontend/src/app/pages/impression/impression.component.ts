@@ -67,15 +67,22 @@ export class ImpressionComponent implements OnDestroy {
   // Le verrou global (un seul job lourd à la fois, tous modules/projets confondus)
   // n'est visible ici qu'à travers les jobs DE CE projet — un job actif sur un
   // autre projet ne s'affiche pas en amont, mais tout lancement recevra quand
-  // même le 409 du backend (géré dans launchRepair()).
+  // même le 409 du backend (géré dans launchRepair()). Une reconstruction (sur le
+  // compte Modal de l'utilisateur) n'est pas dans ce verrou : elle ne bloque rien ici.
   readonly activeJob = computed(() => {
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind !== 'RECONSTRUCTION' && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
+  });
+
+  /** Tout job actif, reconstruction comprise : seulement pour savoir quoi suivre. */
+  private readonly anyActiveJob = computed(() => {
     const jobs = this.project()?.jobs ?? [];
     return jobs.find((j) => j.status === 'PENDING' || j.status === 'RUNNING') ?? null;
   });
 
   readonly activeRepairJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'REPAIR' ? job : null;
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind === 'REPAIR' && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
   });
 
   readonly lastFinishedJob = computed(() => {
@@ -120,7 +127,9 @@ export class ImpressionComponent implements OnDestroy {
       next: (project) => {
         this.project.set(project);
         this.loading.set(false);
-        const active = this.activeJob();
+        // Suit en priorité le job du verrou (sa barre est affichée ici) ; à défaut une
+        // reconstruction, pour recharger le maillage quand elle se termine.
+        const active = this.activeJob() ?? this.anyActiveJob();
         if (active) this.startPoll(active.id);
       },
       error: () => { this.error.set("Impossible de charger le projet."); this.loading.set(false); },

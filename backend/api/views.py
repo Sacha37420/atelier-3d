@@ -4,7 +4,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from django.db import transaction
+import hashlib
+
+from django.db import connection, transaction
 from django.db.models import Max, ProtectedError
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
@@ -16,7 +18,7 @@ from rest_framework import generics, status
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 
-from . import facade, permissions, reconstruction, repair, segmentation, storage_backend, storage_client, video_import
+from . import facade, lab_ai, lab_ai_jobs, permissions, reconstruction, repair, segmentation, storage_backend, storage_client, video_import
 from .models import (
     Department, UserRecord, Project, ProjectShare, Photo, Job, Mesh, Part, Joint, PhotoLabel,
     SemanticClass, CadSketch, CadOperation, CadAssemblyInstance, CadAssemblyConstraint,
@@ -35,6 +37,26 @@ from .tasks import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _heavy_job_active() -> bool:
+    """Verrou global des jobs calculés sur le serveur du lab (un seul à la fois, tous modules
+    et projets confondus — CPU partagé). Les reconstructions n'y entrent plus : elles calculent
+    sur le Modal de l'utilisateur, dans leur propre file Celery (chantier atelier-3d-modal, I5).
+    À appeler dans une transaction (select_for_update)."""
+    return (Job.objects.select_for_update()
+            .filter(status__in=[Job.PENDING, Job.RUNNING])
+            .exclude(kind=Job.RECONSTRUCTION)
+            .exists())
+
+
+def _lock_user_reconstructions(sub: str) -> None:
+    """Verrou PostgreSQL de transaction propre à `sub` : deux lancements simultanés du même
+    utilisateur se sérialisent (un `select_for_update` sur zéro ligne ne verrouille rien)."""
+    key = int.from_bytes(hashlib.sha256(f'atelier-3d:reconstruction:{sub}'.encode()).digest()[:8],
+                         'big', signed=True)
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [key])
 
 
 def _get_or_404(klass, **kwargs):
@@ -481,11 +503,15 @@ class ReconstructionEstimateView(APIView):
 
 class ReconstructionLaunchView(APIView):
     """
-    POST /api/projects/<id>/reconstruct/ — lance le job RECONSTRUCTION.
-    Refuse (409) si un job lourd est déjà PENDING/RUNNING, tous modules et projets
-    confondus — verrou applicatif global exigé par to_do_3D.md (CPU partagé avec
-    le reste du lab, un seul job lourd actif à la fois). `CELERY_WORKER_CONCURRENCY`
-    à 1 (docker-compose) est le filet de sécurité si ce verrou était contourné.
+    POST /api/projects/<id>/reconstruct/ — lance le job RECONSTRUCTION, calculé sur le compte
+    Modal de l'utilisateur qui lance (service `recon3d`, chantier atelier-3d-modal, I5).
+
+    - Qui paie : le `sub` Keycloak du lanceur, enregistré dans `Job.params['sub']` (jamais
+      l'email) ; le job l'utilise jusqu'au bout, quel que soit le membre qui le regarde.
+    - Pas de repli local : sans IA prête pour ce compte (activation absente, en construction,
+      budget atteint…), refus AVANT toute création de Job, corps `LabAIError.as_dict()`.
+    - Verrous : une seule reconstruction active par utilisateur (409) ; hors du verrou global
+      des autres jobs, qui l'ignore aussi (file Celery `reconstruction`, worker `worker-distant`).
     """
 
     def post(self, request, pk):
@@ -493,20 +519,34 @@ class ReconstructionLaunchView(APIView):
         preset = request.data.get('preset', reconstruction.DEFAULT_PRESET)
         if preset not in reconstruction.PRESETS:
             return Response({'detail': 'Preset inconnu.'}, status=status.HTTP_400_BAD_REQUEST)
-        if project.photos.count() < 3:
+        n_photos = project.photos.count()
+        if n_photos < lab_ai_jobs.MIN_PHOTOS:
             return Response({'detail': "Au moins 3 photos sont nécessaires pour lancer une reconstruction."},
                              status=status.HTTP_400_BAD_REQUEST)
+        if n_photos > lab_ai_jobs.MAX_PHOTOS:
+            return Response({'detail': f"Au plus {lab_ai_jobs.MAX_PHOTOS} photos par reconstruction."},
+                             status=status.HTTP_400_BAD_REQUEST)
+
+        sub = (getattr(request.user, 'claims', None) or {}).get('sub')
+        try:
+            if not isinstance(sub, str) or not sub:
+                raise lab_ai.LabAIError('not_allowed')
+            lab_ai_jobs.check_ready(sub)
+        except lab_ai.LabAIError as exc:
+            return Response(exc.as_dict(), status=exc.status)
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            _lock_user_reconstructions(sub)
+            if Job.objects.filter(kind=Job.RECONSTRUCTION, status__in=[Job.PENDING, Job.RUNNING],
+                                  params__sub=sub).exists():
                 return Response(
-                    {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
-                               "tous modules confondus. Réessayer une fois celui-ci terminé."},
+                    {'detail': "Une reconstruction est déjà en cours pour votre compte — une seule "
+                               "à la fois. Réessayer une fois celle-ci terminée."},
                     status=status.HTTP_409_CONFLICT,
                 )
             job = Job.objects.create(
                 project=project, kind=Job.RECONSTRUCTION, status=Job.PENDING,
-                params={'preset': preset},
+                params={'preset': preset, 'sub': sub},
                 owner_email=getattr(request.user, 'email', ''),
             )
             transaction.on_commit(lambda: run_reconstruction.delay(job.id))
@@ -537,7 +577,8 @@ class MeshImportLaunchView(APIView):
     Même verrou global que les autres jobs lourds : la conversion d'un
     maillage dense (plusieurs centaines de milliers de faces, texture haute
     résolution) peut prendre de quelques secondes à quelques minutes — pas
-    question de la laisser tourner en même temps qu'une reconstruction CPU.
+    question de la laisser tourner en même temps qu’un autre calcul du serveur
+    (les reconstructions, calculées sur Modal, n’entrent plus dans ce verrou).
     """
 
     PRIMARY_EXTENSIONS = {'.obj', '.ply', '.stl', '.glb', '.gltf'}
@@ -570,7 +611,7 @@ class MeshImportLaunchView(APIView):
             )
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            if _heavy_job_active():
                 return Response(
                     {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
                                "tous modules confondus. Réessayer une fois celui-ci terminé."},
@@ -633,7 +674,7 @@ class RepairLaunchView(APIView):
             target_faces = repair.estimate_target_faces_for_size_mb(size_mb)
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            if _heavy_job_active():
                 return Response(
                     {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
                                "tous modules confondus. Réessayer une fois celui-ci terminé."},
@@ -1250,7 +1291,7 @@ class FacadeLaunchView(APIView):
             )
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            if _heavy_job_active():
                 return Response(
                     {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
                                "tous modules confondus. Réessayer une fois celui-ci terminé."},
@@ -1382,7 +1423,7 @@ class CadBuildLaunchView(APIView):
                     return Response({'detail': f"'{key}' invalide."}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            if _heavy_job_active():
                 return Response(
                     {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
                                "tous modules confondus. Réessayer une fois celui-ci terminé."},
@@ -1605,7 +1646,7 @@ class CadAssembleLaunchView(APIView):
                 )
 
         with transaction.atomic():
-            if Job.objects.select_for_update().filter(status__in=[Job.PENDING, Job.RUNNING]).exists():
+            if _heavy_job_active():
                 return Response(
                     {'detail': "Un job lourd est déjà en cours pour l'atelier — un seul à la fois, "
                                "tous modules confondus. Réessayer une fois celui-ci terminé."},

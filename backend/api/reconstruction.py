@@ -1,17 +1,22 @@
 """
 Presets qualité/résolution et estimation de durée pour le job RECONSTRUCTION.
 
-Les temps de référence sont ceux mesurés au Lot 0 (spike technique, avant tout
-code UI/API) : 18 photos réelles et texturées, ~2816px sur le plus grand côté
-(6.84 MPixels/image), pipeline COLMAP 3.11.1 + OpenMVS v2.3.0 CPU-only, sur le
-matériel cible (2 vCPU, 16 Go, sans AVX). Détail dans dev/atelier-3d-spike/timings.log :
+Depuis le chantier atelier-3d-modal (lot 2), la reconstruction calcule sur un GPU L4 du compte
+Modal de l'utilisateur (service `recon3d`). La forme de l'estimation (matching en O(n²), dense
+en O(n × pixels)) reste celle du Lot 0, mesurée sur CPU :
+  18 photos, ~2816 px (6.84 MPixels/image), COLMAP 3.11.1 + OpenMVS v2.3.0 CPU, 2 vCPU :
   feature_extractor 266s + exhaustive_matcher 129s + mapper 5s + image_undistorter 8s
   + InterfaceCOLMAP 1s + DensifyPointCloud 488s + ReconstructMesh 38s + TextureMesh 136s
   = 1071s au total.
+Recalage GPU sur la mesure réelle par oauth-hub du 2026-12-14 (projet 1, 11 photos, préréglage
+« rapide ») : calcul 12,8 s sur L4 contre 277 s sur le CPU du lab (≈ 21 fois plus rapide) ;
+82 s du premier appel à la fin, dont ≈ 30 s de dépôt des 11 photos (≈ 2,7 s par photo, clé
+redemandée à chaque dépôt) et ≈ 40 s d'attente d'un GPU (démarrage à froid).
 
-L'estimation ci-dessous est volontairement pessimiste (majore plutôt que minore) :
-mieux vaut surprendre l'utilisateur par une reconstruction plus rapide que prévu
-que l'inverse.
+L'estimation reste volontairement pessimiste (majore plutôt que minore) : calcul compté
+10 fois plus rapide que le CPU seulement (mesuré : 21), dépôt à 4 s par photo de 1200 px,
+60 s de démarrage. Mieux vaut surprendre l'utilisateur par une reconstruction plus rapide
+que prévu que l'inverse.
 """
 
 PRESETS = {
@@ -41,6 +46,11 @@ _CAL_FEATURE_MATCH_S = 266 + 129        # feature_extractor + exhaustive_matcher
 _CAL_DENSE_S = 488 + 38 + 136           # DensifyPointCloud + ReconstructMesh + TextureMesh
 _CAL_FIXED_S = 5 + 8 + 1                # mapper + image_undistorter + InterfaceCOLMAP
 
+# ── Recalage GPU (mesure du 2026-12-14, cf. en tête) ──────────────────────────
+_GPU_SPEEDUP = 10                       # pessimiste : 21 mesuré
+_GPU_COLD_START_S = 60                  # attente d'un GPU L4 (≈ 40 s mesurées)
+_UPLOAD_S_PER_PHOTO_1200 = 4.0          # dépôt d'une photo de 1200 px (≈ 2,7 s mesurées)
+
 # Avertir avant de lancer un job dont l'estimation dépasse ce seuil (cf. Lot 4 —
 # scénario drone, centaines de photos — mais utile dès le Lot 1 pour un gros lot
 # de photos d'objet).
@@ -58,4 +68,6 @@ def estimate_duration_seconds(n_photos: int, preset: str) -> float:
     n = max(n_photos, 1)
     feature_match = _CAL_FEATURE_MATCH_S * (n / _CAL_N_PHOTOS) ** 2 * pixel_ratio
     dense = _CAL_DENSE_S * (n / _CAL_N_PHOTOS) * pixel_ratio
-    return feature_match + dense + _CAL_FIXED_S
+    compute = (feature_match + dense + _CAL_FIXED_S) / _GPU_SPEEDUP
+    upload = _UPLOAD_S_PER_PHOTO_1200 * n * (cfg['max_image_size'] / 1200) ** 2
+    return _GPU_COLD_START_S + upload + compute

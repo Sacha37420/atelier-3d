@@ -118,6 +118,14 @@ CELERY_TASK_TRACK_STARTED = True
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
+# Les reconstructions (calcul sur le Modal de l'utilisateur, attente de plusieurs minutes)
+# ont leur file, servie par le service compose `worker-distant` (--concurrency=2) ; le worker
+# `worker` garde la file par défaut (`celery`, --concurrency=1) pour tous les autres jobs.
+CELERY_TASK_DEFAULT_QUEUE = 'celery'
+CELERY_TASK_ROUTES = {
+    'api.tasks.run_reconstruction': {'queue': 'reconstruction'},
+    'api.tasks.supprimer_travail_distant': {'queue': 'reconstruction'},
+}
 
 # ── Django REST Framework ──────────────────────────────────────────────────────
 REST_FRAMEWORK = {

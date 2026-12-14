@@ -79,17 +79,25 @@ export class BatimentsComponent implements OnDestroy {
     return this.project()?.photos.find((p) => p.id === id) ?? null;
   });
 
+  // Job actif soumis au verrou global (un seul à la fois, tous modules confondus).
+  // Une reconstruction (sur le compte Modal de l'utilisateur) n'est pas dans ce
+  // verrou et peut tourner en même temps qu'un autre job : elle est ignorée ici.
   readonly activeJob = computed(() => {
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind !== 'RECONSTRUCTION' && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
+  });
+
+  /** Tout job actif, reconstruction comprise : seulement pour savoir quoi suivre. */
+  private readonly anyActiveJob = computed(() => {
     const jobs = this.project()?.jobs ?? [];
     return jobs.find((j) => j.status === 'PENDING' || j.status === 'RUNNING') ?? null;
   });
 
-  // Le verrou global n'autorise qu'un seul job actif tous modules confondus —
-  // n'afficher la barre de progression ici que pour un job SEGMENTATION_FACADE
-  // (cf. limite connue documentée dans la mémoire atelier-3d-navigation-par-lot).
+  // N'afficher la barre de progression ici que pour un job SEGMENTATION_FACADE,
+  // cherché parmi tous les jobs actifs du projet.
   readonly activeFacadeJob = computed(() => {
-    const job = this.activeJob();
-    return job?.kind === 'SEGMENTATION_FACADE' ? job : null;
+    const jobs = this.project()?.jobs ?? [];
+    return jobs.find((j) => j.kind === 'SEGMENTATION_FACADE' && (j.status === 'PENDING' || j.status === 'RUNNING')) ?? null;
   });
 
   readonly lastFinishedFacadeJob = computed(() => {
@@ -142,7 +150,9 @@ export class BatimentsComponent implements OnDestroy {
         } else {
           this.semanticClasses.set([]);
         }
-        const active = this.activeJob();
+        // Suit en priorité le job du verrou (barre de façade) ; à défaut une
+        // reconstruction, pour recharger le projet quand elle se termine.
+        const active = this.activeJob() ?? this.anyActiveJob();
         if (active) this.startPoll(active.id);
       },
       error: () => { this.error.set("Impossible de charger le projet."); this.loading.set(false); },

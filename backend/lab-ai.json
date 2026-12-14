@@ -3,6 +3,6 @@
   "provider": "modal",
   "title": "Atelier 3D",
   "services": [
-    {"name": "recon3d", "kind": "recon3d", "model": "colmap-openmvs-l4"}
+    {"name": "recon3d", "kind": "recon3d", "model": "colmap4-openmvs-l4"}
   ]
 }

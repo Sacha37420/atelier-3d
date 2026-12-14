@@ -138,6 +138,18 @@ COLMAP ni OpenMVS (chantier `atelier-3d-modal`, contrat v2, interface I5 ; lots 
 **Vérifié le :** 2026-12-14 — `chantiers/tests/essai.sh` sur le clone : 247 tests OK (1 échec attendu) ;
 `ng build` vert, test Node 9/9. Non déployé (image à reconstruire entièrement).
 
+## Lot 8 — Reconstruction sur COLMAP 4 (démarrage et précision, mesure)   ·   statut : en cours
+**Objectif :** préparer le banc de l'étude v2 du chantier `atelier-3d-modal` (`ETUDE-V2.md`, contrat v3) :
+le service `recon3d` passe au modèle `colmap4-openmvs-l4` (COLMAP 4.2.1 + OpenMVS v2.4.0), qui garde le
+calcul de v1 par défaut et ajoute des réglages d'essai (points ALIKED, appariement LightGlue, cartographe
+global, densification) et la mesure du démarrage. Le choix des réglages par défaut est un lot suivant.
+**Tâches :**
+- [x] `backend/lab-ai.json` : modèle `colmap4-openmvs-l4` (l'activation passe « à mettre à jour »)
+**Tests à passer avant de clore le lot :**
+- [x] `test_enregistrer_ia` (définition I4 avec le nouveau modèle)
+- [ ] En réel : activation reconstruite, banc sur trois projets (`chantiers/atelier-3d-modal/lot0/`)
+**Vérifié le :**
+
 ## Mise en service — chantier « failles » (2026-11-01)
 Les mentions « non déployé » ci-dessus datent d'avant cette mise en service. Image construite pendant
 que l'ancienne tournait, `scripts/app-test.sh` : 175 tests OK, puis `up -d --no-build` ; ports

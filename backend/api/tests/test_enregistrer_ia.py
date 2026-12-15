@@ -180,7 +180,7 @@ class EnregistrerIaTests(SimpleTestCase):
         data = json.loads((backend / 'lab-ai.json').read_text(encoding='utf-8'))
         self.assertEqual(data, {
             'version': 1, 'provider': 'modal', 'title': 'Atelier 3D',
-            'services': [{'name': 'recon3d', 'kind': 'recon3d', 'model': 'colmap4-openmvs-cu128-l4'}]})
+            'services': [{'name': 'recon3d', 'kind': 'recon3d', 'model': 'colmap4-aliked-openmvs-cu128-l4'}]})
 
     def test_reglages_absents(self):
         """Compte de service non configuré : une ligne, aucun appel, la commande ne lève pas."""

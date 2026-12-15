@@ -138,7 +138,7 @@ COLMAP ni OpenMVS (chantier `atelier-3d-modal`, contrat v2, interface I5 ; lots 
 **Vérifié le :** 2026-12-14 — `chantiers/tests/essai.sh` sur le clone : 247 tests OK (1 échec attendu) ;
 `ng build` vert, test Node 9/9. Non déployé (image à reconstruire entièrement).
 
-## Lot 8 — Reconstruction sur COLMAP 4 (démarrage et précision, mesure)   ·   statut : en cours
+## Lot 8 — Reconstruction sur COLMAP 4 (démarrage et précision, mesure)   ·   statut : livré
 **Objectif :** préparer le banc de l'étude v2 du chantier `atelier-3d-modal` (`ETUDE-V2.md`, contrat v3) :
 le service `recon3d` passe au modèle `colmap4-openmvs-l4` (COLMAP 4.2.1 + OpenMVS v2.4.0), qui garde le
 calcul de v1 par défaut et ajoute des réglages d'essai (points ALIKED, appariement LightGlue, cartographe
@@ -152,7 +152,21 @@ global, densification) et la mesure du démarrage. Le choix des réglages par d�
 **Tests à passer avant de clore le lot :**
 - [x] `test_enregistrer_ia` (définition I4 avec le nouveau modèle)
 - [x] En réel : activation reconstruite, banc sur trois projets (`chantiers/atelier-3d-modal/lot0/`)
-- [ ] En réel : points ALIKED/LightGlue mesurés sur la base CUDA 12.8.1
+- [x] En réel : points ALIKED/LightGlue mesurés sur la base CUDA 12.8.1 (p38 : 81/96 photos placées contre
+  31 en SIFT, appariement exhaustif ≈ 22 min)
+**Vérifié le :** 2026-12-15
+
+## Lot 9 — Reconstruction : réglages retenus par défaut   ·   statut : en cours
+**Objectif :** lot C de l'étude v2 (`chantiers/atelier-3d-modal/ETUDE-V2.md`) : le calcul par défaut du
+service `recon3d` devient celui que le banc a retenu — points ALIKED, appariement LightGlue sur les paires
+choisies par vocabulaire visuel (au lieu de toutes les paires), cartographe incrémental, densification sur
+processeur (niveau 1, 8 vues).
+**Tâches :**
+- [x] `backend/lab-ai.json` : modèle `colmap4-aliked-openmvs-cu128-l4` (l'activation passe « à mettre à jour »)
+- [ ] Estimation de durée (`api/reconstruction.py`) recalée sur la mesure du nouveau calcul
+**Tests à passer avant de clore le lot :**
+- [x] `test_enregistrer_ia` (définition I4 avec le nouveau modèle)
+- [ ] En réel : banc sur p38, p36, p1 avec le calcul par défaut, comparé à l'appariement exhaustif
 **Vérifié le :**
 
 ## Mise en service — chantier « failles » (2026-11-01)

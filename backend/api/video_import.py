@@ -31,6 +31,18 @@ SHARPNESS_REJECT_PERCENTILE = 25
 # bas s'il veut plus de frames).
 MAX_FRAMES = 120
 
+# Fréquence d'échantillonnage maximale acceptée (l'interface envoie DEFAULT_FPS) :
+# au-delà, une vidéo longue écrivait des milliers d'images dans le répertoire
+# temporaire, toutes notées, dans la requête même.
+MAX_FPS = 10.0
+
+# Délai laissé à ffmpeg : l'extraction tourne dans la requête HTTP.
+FFMPEG_TIMEOUT_S = 300
+
+
+class VideoImportError(Exception):
+    """Vidéo illisible par ffmpeg, ou extraction trop longue."""
+
 
 def _laplacian_sharpness(image_path: Path) -> float:
     """Variance du Laplacien : plus la valeur est haute, plus l'image est nette."""
@@ -48,15 +60,21 @@ def extract_frames_from_video(video_path: Path, project, fps: float = DEFAULT_FP
     """
     tmpdir = Path(tempfile.mkdtemp(prefix='atelier3d-frames-'))
     try:
-        subprocess.run(
-            [
-                'ffmpeg', '-y', '-i', str(video_path),
-                '-vf', f'fps={fps}',
-                '-qscale:v', '2',
-                str(tmpdir / 'frame_%05d.jpg'),
-            ],
-            check=True, capture_output=True,
-        )
+        # `-protocol_whitelist file` : le fichier envoyé ne peut faire ouvrir à ffmpeg
+        # que des fichiers locaux — une liste de lecture (HLS, concat…) qui désigne
+        # une adresse réseau est refusée, au lieu d'être suivie depuis le serveur.
+        try:
+            subprocess.run(
+                [
+                    'ffmpeg', '-y', '-protocol_whitelist', 'file', '-i', str(video_path),
+                    '-vf', f'fps={fps}',
+                    '-qscale:v', '2',
+                    str(tmpdir / 'frame_%05d.jpg'),
+                ],
+                check=True, capture_output=True, timeout=FFMPEG_TIMEOUT_S,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise VideoImportError() from exc
 
         frame_paths = sorted(tmpdir.glob('frame_*.jpg'))
         if not frame_paths:

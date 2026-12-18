@@ -16,20 +16,20 @@ from .helpers import boite_ply
 
 class EstimationsTests(SimpleTestCase):
 
-    def test_reconstruction_calee_sur_la_mesure_de_reference(self):
-        # 18 photos de 2816 px : 1071 s mesurées sur CPU (Lot 0), compté 10 fois plus vite sur
-        # GPU (21 mesuré le 2026-12-14), + dépôt (4 s par photo de 1200 px) + 60 s de démarrage.
-        avec_reference = {**reconstruction.PRESETS, 'reference': {'max_image_size': 2816}}
-        depot = lambda n: 4 * n * (2816 / 1200) ** 2
-        with mock.patch.dict(reconstruction.PRESETS, avec_reference):
-            self.assertAlmostEqual(reconstruction.estimate_duration_seconds(18, 'reference'),
-                                   60 + depot(18) + 1071 / 10)
-            # L'appariement exhaustif croît en n², la densification en n.
-            double = reconstruction.estimate_duration_seconds(36, 'reference')
-            self.assertAlmostEqual(double, 60 + depot(36) + (4 * 395 + 2 * 662 + 14) / 10)
+    def test_reconstruction_lineaire_en_photos(self):
+        # Appariement limité aux 40 voisines (Lot 9) : plus de terme en n². 2000 px : 20 s de
+        # calcul + 4 s de dépôt par photo, 300 s de démarrage, 60 s fixes.
+        self.assertAlmostEqual(reconstruction.estimate_duration_seconds(96, 'equilibre'),
+                               360 + 96 * 24)
+        un, deux = (reconstruction.estimate_duration_seconds(n, 'equilibre') for n in (50, 100))
+        self.assertAlmostEqual(deux - un, 50 * 24)
 
     def test_reconstruction_jamais_sous_la_mesure_reelle(self):
-        # 2026-12-14 : 11 photos, « rapide », 82 s du premier appel à la fin (oauth-hub, L4).
+        # Bout en bout mesuré le 2026-12-15 (équilibré, 40 voisins pour p38), GPU à froid ≈ 270 s.
+        for n, mesure in ((11, 121 + 270), (60, 1406 + 270), (96, 1630 + 270)):
+            with self.subTest(n=n):
+                self.assertGreater(reconstruction.estimate_duration_seconds(n, 'equilibre'), mesure)
+        # 2026-12-14 : 11 photos, « rapide », 82 s du premier appel à la fin.
         self.assertGreater(reconstruction.estimate_duration_seconds(11, 'rapide'), 82)
 
     def test_reconstruction_croissante_et_seuil_d_avertissement(self):

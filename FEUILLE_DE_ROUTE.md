@@ -156,18 +156,23 @@ global, densification) et la mesure du démarrage. Le choix des réglages par d�
   31 en SIFT, appariement exhaustif ≈ 22 min)
 **Vérifié le :** 2026-12-15
 
-## Lot 9 — Reconstruction : réglages retenus par défaut   ·   statut : en cours
+## Lot 9 — Reconstruction : réglages retenus par défaut   ·   statut : livré
 **Objectif :** lot C de l'étude v2 (`chantiers/atelier-3d-modal/ETUDE-V2.md`) : le calcul par défaut du
 service `recon3d` devient celui que le banc a retenu — points ALIKED, appariement LightGlue sur les paires
 choisies par vocabulaire visuel (au lieu de toutes les paires), cartographe incrémental, densification sur
 processeur (niveau 1, 8 vues).
 **Tâches :**
 - [x] `backend/lab-ai.json` : modèle `colmap4-aliked-openmvs-cu128-l4` (l'activation passe « à mettre à jour »)
-- [ ] Estimation de durée (`api/reconstruction.py`) recalée sur la mesure du nouveau calcul
+- [x] Après le banc : 40 photos voisines au lieu de 20 (20 ne plaçait que 46 photos sur 96 pour p38) —
+  modèle `colmap4-aliked40-openmvs-cu128-l4`
+- [x] Estimation de durée (`api/reconstruction.py`) recalée sur la mesure du nouveau calcul : linéaire en
+  photos (20 s de calcul et 4 s de dépôt par photo à 2000 px, 300 s de démarrage à froid, 60 s fixes)
 **Tests à passer avant de clore le lot :**
 - [x] `test_enregistrer_ia` (définition I4 avec le nouveau modèle)
-- [ ] En réel : banc sur p38, p36, p1 avec le calcul par défaut, comparé à l'appariement exhaustif
-**Vérifié le :**
+- [x] `test_geometrie` : estimation linéaire, jamais sous les durées mesurées
+- [x] En réel : banc sur p38, p36, p1 avec le calcul par défaut, comparé à l'appariement exhaustif
+  (p38, 40 voisines : 80/96 photos placées contre 81, calcul 1 362 s contre 2 005 s)
+**Vérifié le :** 2026-12-19
 
 ## Mise en service — chantier « failles » (2026-11-01)
 Les mentions « non déployé » ci-dessus datent d'avant cette mise en service. Image construite pendant

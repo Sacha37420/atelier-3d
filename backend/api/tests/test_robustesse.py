@@ -1,5 +1,6 @@
 """Entrées mal formées et pannes de storage : une réponse lisible (400, 404,
 502), jamais une erreur 500."""
+import subprocess
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -132,3 +133,49 @@ class StorageArreteTests(Base):
                                      region_map=f'projects/{self.p.id}/photos/regions/1_regions.npz')
         self.assert502(self.alice.post(f'/api/photos/{photo.id}/labels/',
                                        {'x': 0.5, 'y': 0.5, 'semantic_class': 'mur'}, format='json'))
+
+
+class DepotDeVideoTests(Base):
+    """Dépôt de vidéo : `fps` borné, ffmpeg limité aux fichiers locaux et borné
+    dans le temps, vidéo illisible ⇒ 400 (rapport de la nuit sécurité du 2026-12-18)."""
+
+    def url(self):
+        return f'/api/projects/{self.p.id}/video/'
+
+    def video(self, nom='film.mp4'):
+        return SimpleUploadedFile(nom, b'octets de film')
+
+    def test_fps_hors_bornes_refuse_sans_extraire(self):
+        with mock.patch('api.views.video_import.extract_frames_from_video') as extraire:
+            for fps in ('0', '-1', 'nan', 'inf', '1000'):
+                with self.subTest(fps=fps):
+                    resp = self.alice.post(self.url(), {'file': self.video(), 'fps': fps}, format='multipart')
+                    self.assertEqual(resp.status_code, 400)
+        extraire.assert_not_called()
+
+    def test_ffmpeg_ne_lit_que_des_fichiers_locaux(self):
+        vus = {}
+
+        def lancer(args, **kwargs):
+            vus.update(args=list(args), kwargs=kwargs)
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch('api.video_import.subprocess.run', side_effect=lancer):
+            resp = self.alice.post(self.url(), {'file': self.video('liste.m3u8'), 'fps': '2'},
+                                   format='multipart')
+        self.assertEqual(resp.status_code, 400)          # aucune image extraite
+        args = vus['args']
+        entree = args.index('-i')
+        liste_blanche = args.index('-protocol_whitelist')
+        self.assertLess(liste_blanche, entree)
+        self.assertEqual(args[liste_blanche + 1], 'file')
+        self.assertFalse(args[entree + 1].endswith('.m3u8'))    # le nom envoyé n'est pas repris
+        self.assertTrue(vus['kwargs'].get('timeout'))
+
+    def test_video_illisible_400(self):
+        for erreur in (subprocess.CalledProcessError(1, ['ffmpeg']), subprocess.TimeoutExpired(['ffmpeg'], 1)):
+            with self.subTest(erreur=type(erreur).__name__):
+                with mock.patch('api.video_import.subprocess.run', side_effect=erreur):
+                    resp = self.alice.post(self.url(), {'file': self.video()}, format='multipart')
+                self.assertEqual(resp.status_code, 400)
+        self.assertEqual(Photo.objects.filter(project=self.p).count(), 0)

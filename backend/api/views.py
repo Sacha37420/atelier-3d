@@ -449,6 +449,8 @@ class VideoUploadView(APIView):
     sont concernés), l'extraction reste rapide devant les étapes SfM/MVS.
     """
 
+    VIDEO_SUFFIXES = {'.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi'}
+
     def post(self, request, pk):
         project = permissions.get_editable_project(request, pk)
         video_file = request.FILES.get('file')
@@ -459,13 +461,25 @@ class VideoUploadView(APIView):
             fps = float(request.data.get('fps', video_import.DEFAULT_FPS))
         except (TypeError, ValueError):
             return Response({'detail': "Paramètre 'fps' invalide."}, status=status.HTTP_400_BAD_REQUEST)
+        if not math.isfinite(fps) or not 0 < fps <= video_import.MAX_FPS:
+            return Response({'detail': f"Paramètre 'fps' hors bornes (0 < fps ≤ {video_import.MAX_FPS:g})."},
+                            status=status.HTTP_400_BAD_REQUEST)
 
-        tmp_path = Path(tempfile.gettempdir()) / f'atelier3d-upload-{uuid.uuid4().hex}-{video_file.name}'
+        # Nom du fichier temporaire sans le nom envoyé : ffmpeg choisit certains
+        # lecteurs (listes de lecture HLS) d'après l'extension. Seules les
+        # extensions vidéo courantes sont reprises.
+        suffix = Path(video_file.name).suffix.lower()
+        if suffix not in self.VIDEO_SUFFIXES:
+            suffix = ''
+        tmp_path = Path(tempfile.gettempdir()) / f'atelier3d-upload-{uuid.uuid4().hex}{suffix}'
         with open(tmp_path, 'wb') as fh:
             for chunk in video_file.chunks():
                 fh.write(chunk)
         try:
             photos = video_import.extract_frames_from_video(tmp_path, project, fps=fps)
+        except video_import.VideoImportError:
+            return Response({'detail': "Vidéo illisible (format non reconnu ou extraction trop longue)."},
+                            status=status.HTTP_400_BAD_REQUEST)
         finally:
             tmp_path.unlink(missing_ok=True)
 

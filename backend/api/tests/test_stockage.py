@@ -246,6 +246,17 @@ class ReplicationDesPartagesTests(Base):
         storage_client.sync_project_share(self.p)
         self.assertEqual(self.storage.partages[self.ns], {ALICE: 'write', BOB: 'write', CHLOE: 'read'})
 
+    def test_retrait_d_un_membre_encode_son_email_dans_l_url(self):
+        # Une adresse entre guillemets peut porter « / », « .. » ou « ? » : en
+        # clair dans le chemin, le DELETE du compte de service visait une autre
+        # route de storage que celle du membre.
+        self.storage.partages[self.ns] = {ALICE: 'write', '"/../../x/?"@ssolab.local': 'read'}
+        storage_client.sync_project_share(self.p)
+        self.assertEqual(
+            [url for _, url in self.storage.appels_vers('/members/', 'DELETE')],
+            [f'http://storage.test/api/shares/{self.ns}/members/%22%2F..%2F..%2Fx%2F%3F%22@ssolab.local/'],
+        )
+
     def test_un_partage_par_projet_racine(self):
         autre = self.projet(BOB)
         storage_client.sync_project_share(self.p)

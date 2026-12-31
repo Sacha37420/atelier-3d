@@ -67,6 +67,11 @@ class SerrureTests(LabMixin, TestCase):
         self.assertEqual(resp.status_code, 403)
         self.assertIn('Token invalide', resp.json()['detail'])
 
+    def test_jeton_sans_echeance_refuse(self):
+        resp = self.appel(jeton(exp=None))
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn('Token invalide', resp.json()['detail'])
+
     def test_signature_d_une_autre_cle_refusee(self):
         autre = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.assertEqual(self.appel(jeton(cle=autre)).status_code, 403)

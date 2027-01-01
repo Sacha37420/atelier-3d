@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import logging
 import time
+from urllib.parse import quote
 
 import requests
 from django.conf import settings
@@ -402,9 +403,13 @@ def set_member(namespace: str, email: str, role: str) -> None:
 
 
 def remove_member(namespace: str, email: str) -> None:
+    # L'e-mail devient un segment de chemin : encodé, pour qu'un « / », un « ? »
+    # ou un « .. » (permis entre guillemets dans une adresse) ne fasse pas viser
+    # au compte de service une autre route de storage.
     try:
         resp = requests.delete(
-            _shares_url(f'{namespace}/members/{email}/'), headers=_headers(), timeout=_TIMEOUT,
+            _shares_url(f"{namespace}/members/{quote(email, safe='@+')}/"),
+            headers=_headers(), timeout=_TIMEOUT,
         )
     except requests.RequestException as exc:
         raise StorageClientError(f'storage injoignable : {exc}') from exc
